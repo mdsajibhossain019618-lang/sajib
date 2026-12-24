@@ -1,0 +1,19 @@
+# Prism Pop
+
+Colorful block puzzle game (Flutter, Android).
+
+- Home screen -> game -> end screen
+- 8x8 board, drag or tap to place, line pop, combo, level
+- Bomb / Shuffle / Undo power-ups, Second Chance
+- Background music and sound effects (assets/audio, generated)
+- AdMob test ads: banner, interstitial (game over), rewarded (Second Chance).
+  Replace the test unit ids in lib/ads.dart and the test app id in
+  AndroidManifest.xml with real ids after AdMob payment setup.
+- Firebase backend: events (install, app_open, game_start, game_end,
+  level_up, ad views) go to Firestore collection `prism_pop_events` in the
+  existing Firebase project for the owner dashboard. Offline events queue
+  on the phone and retry. `assets/firebase_config.json` is not in GitHub;
+  add it locally from the Firebase console (register Android app
+  com.sajib.prism_pop) before building.
+
+Build: flutter build apk --release --target-platform android-arm64
