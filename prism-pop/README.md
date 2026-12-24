@@ -4,7 +4,11 @@ Colorful block puzzle game (Flutter, Android).
 
 - Home screen -> game -> end screen
 - 8x8 board, drag or tap to place, line pop, combo, level
-- Bomb / Shuffle / Undo power-ups, Second Chance
+- Bomb / Shuffle / Undo power-ups, Second Chance. Every power-up
+  costs one rewarded ad: tapping shows a loading overlay while the
+  ad loads/retries (it never fails silently). After the ad, Bomb
+  aiming shows a banner; tapping the board blasts exactly 5 cells
+  in a plus shape (centre + up/down/left/right, edge taps included).
 - Background music and sound effects (assets/audio, generated)
 - Game over only when no tray piece fits AND the board is almost full;
   while room remains, an unplayable tray is swapped for fitting pieces.

@@ -40,11 +40,35 @@ final List<List<Point<int>>> kShapes = [
   [const Point(0, 0), const Point(1, 0), const Point(2, 0), const Point(1, 1)],
   [const Point(0, 0), const Point(1, 0), const Point(2, 0), const Point(3, 0)],
   [const Point(0, 0), const Point(0, 1), const Point(0, 2), const Point(0, 3)],
-  [const Point(0, 0), const Point(1, 0), const Point(2, 0), const Point(0, 1), const Point(1, 1), const Point(2, 1)],
-  [const Point(0, 0), const Point(1, 0), const Point(0, 1), const Point(1, 1), const Point(0, 2), const Point(1, 2)],
+  [
+    const Point(0, 0),
+    const Point(1, 0),
+    const Point(2, 0),
+    const Point(0, 1),
+    const Point(1, 1),
+    const Point(2, 1)
+  ],
+  [
+    const Point(0, 0),
+    const Point(1, 0),
+    const Point(0, 1),
+    const Point(1, 1),
+    const Point(0, 2),
+    const Point(1, 2)
+  ],
   [const Point(0, 0), const Point(1, 0), const Point(1, 1), const Point(2, 1)],
   [const Point(1, 0), const Point(2, 0), const Point(0, 1), const Point(1, 1)],
-  [const Point(0, 0), const Point(1, 0), const Point(2, 0), const Point(0, 1), const Point(1, 1), const Point(2, 1), const Point(0, 2), const Point(1, 2), const Point(2, 2)],
+  [
+    const Point(0, 0),
+    const Point(1, 0),
+    const Point(2, 0),
+    const Point(0, 1),
+    const Point(1, 1),
+    const Point(2, 1),
+    const Point(0, 2),
+    const Point(1, 2),
+    const Point(2, 2)
+  ],
 ];
 
 /// Green progress bar: progress through the current 10-level cycle.
@@ -157,6 +181,22 @@ bool isTrulyGameOver(List<List<int?>> board, List<Piece?> tray) =>
     !anyTrayPieceFits(board, tray) &&
     emptyCellCount(board) < kGameOverEmptyLimit;
 
+/// Cells a Bomb blast clears: exactly 5 cells in a plus shape
+/// (centre + up + down + left + right). The centre is clamped one
+/// cell in from every edge, so tapping a corner or edge cell still
+/// blasts a full 5 cells instead of only 3-4.
+List<Point<int>> bombBlastCells(int row, int col, int n) {
+  final r = row.clamp(1, n - 2);
+  final c = col.clamp(1, n - 2);
+  return [
+    Point(c, r), // centre
+    Point(c, r - 1), // up
+    Point(c, r + 1), // down
+    Point(c - 1, r), // left
+    Point(c + 1, r), // right
+  ];
+}
+
 /// True when levelling from [oldLevel] to [newLevel] crosses a
 /// multiple of 10 (10, 20, 30, ...): the interstitial ad moment.
 /// Ads show every 10 levels, not at game over.
@@ -220,8 +260,7 @@ class GamePage extends StatefulWidget {
   State<GamePage> createState() => _GamePageState();
 }
 
-class _GamePageState extends State<GamePage>
-    with TickerProviderStateMixin {
+class _GamePageState extends State<GamePage> with TickerProviderStateMixin {
   static const int n = 8;
   final Random _rng = Random();
   final GlobalKey _boardKey = GlobalKey();
@@ -246,6 +285,7 @@ class _GamePageState extends State<GamePage>
   bool _bombMode = false;
   int _score = 0, _best = 0, _combo = 1, _lines = 0, _moves = 0;
   bool _adBusy = false; // a rewarded ad is loading/showing for a power-up
+  String? _adLoadingName; // which power-up the loading overlay is for
   int _points = 0; // spin-wheel points balance (persistent)
   Screen _spinReturn = Screen.home;
   double _wheelTurns = 0;
@@ -260,8 +300,7 @@ class _GamePageState extends State<GamePage>
   // Background music and sound effects are fully separate: separate
   // players, separate toggles, music quieter so SFX stay audible.
   final AudioPlayer _music = AudioPlayer();
-  final List<AudioPlayer> _sfxPool =
-      List.generate(4, (_) => AudioPlayer());
+  final List<AudioPlayer> _sfxPool = List.generate(4, (_) => AudioPlayer());
   int _sfxNext = 0;
   late final AnimationController _bgAnim;
   late final AnimationController _borderAnim;
@@ -277,13 +316,13 @@ class _GamePageState extends State<GamePage>
   @override
   void initState() {
     super.initState();
-    _bgAnim = AnimationController(
-        vsync: this, duration: const Duration(seconds: 7))
-      ..repeat(reverse: true);
+    _bgAnim =
+        AnimationController(vsync: this, duration: const Duration(seconds: 7))
+          ..repeat(reverse: true);
     // Rotating rainbow glow around the board border.
-    _borderAnim = AnimationController(
-        vsync: this, duration: const Duration(seconds: 6))
-      ..repeat();
+    _borderAnim =
+        AnimationController(vsync: this, duration: const Duration(seconds: 6))
+          ..repeat();
     _loadPrefs();
     _startMusic();
     // Professional splash: ~2.4s brand animation, tap to skip.
@@ -400,13 +439,17 @@ class _GamePageState extends State<GamePage>
   void _newGame() {
     setState(() {
       _board = List.generate(n, (_) => List.filled(n, null));
-      _score = 0; _combo = 1; _lines = 0; _moves = 0;
+      _score = 0;
+      _combo = 1;
+      _lines = 0;
+      _moves = 0;
       _tray = _newTray(); // level 1 pieces for a fresh game
       _clearing = false;
       _clearingCells.clear();
       _selected = null;
       _bombMode = false;
       _adBusy = false;
+      _adLoadingName = null;
       _secondChanceUsed = false;
       _ending = false;
       _snapshot = null;
@@ -432,7 +475,10 @@ class _GamePageState extends State<GamePage>
       for (var c = rawCol.floor() - 1; c <= rawCol.floor() + 1; c++) {
         if (!_canPlace(piece, r, c)) continue;
         final d = (r - rawRow) * (r - rawRow) + (c - rawCol) * (c - rawCol);
-        if (d < bestDist) { bestDist = d; best = Point(c, r); }
+        if (d < bestDist) {
+          bestDist = d;
+          best = Point(c, r);
+        }
       }
     }
     if (best != null) return best;
@@ -449,7 +495,10 @@ class _GamePageState extends State<GamePage>
     _snapshot = {
       'board': _board.map((row) => List<int?>.from(row)).toList(),
       'tray': List<Piece?>.from(_tray),
-      'score': _score, 'combo': _combo, 'lines': _lines, 'moves': _moves,
+      'score': _score,
+      'combo': _combo,
+      'lines': _lines,
+      'moves': _moves,
     };
   }
 
@@ -488,7 +537,9 @@ class _GamePageState extends State<GamePage>
       }
       _tray[trayIndex] = null;
       _selected = null;
-      _dragIndex = null; _hover.value = null; _dragPos.value = null;
+      _dragIndex = null;
+      _hover.value = null;
+      _dragPos.value = null;
       _moves++;
       // Score is NOT added yet when a line will vanish: the player
       // sees the glow, the line vanishes, THEN the score counts up.
@@ -591,8 +642,11 @@ class _GamePageState extends State<GamePage>
         ? 0
         : DateTime.now().difference(_gameStart!).inSeconds;
     Backend.instance.log('game_end', {
-      'score': _score, 'level': _level, 'lines': _lines,
-      'moves': _moves, 'seconds': seconds,
+      'score': _score,
+      'level': _level,
+      'lines': _lines,
+      'moves': _moves,
+      'seconds': seconds,
     });
     // Straight to the end screen: interstitials now show every 10
     // levels during play, not at game over. Second Chance (rewarded)
@@ -602,47 +656,109 @@ class _GamePageState extends State<GamePage>
 
   // Every power-up use requires watching one rewarded ad. There are no
   // free counts: [apply] runs only after the reward is earned and the
-  // ad closes; if no ad is ready or it is skipped, nothing is applied.
-  void _powerUpWithAd(String name, VoidCallback apply) {
-    if (_adBusy || _clearing || _screen != Screen.game) return;
-    _adBusy = true;
+  // ad closes; if no ad can load or it is skipped, nothing is applied.
+  //
+  // The tap gives feedback immediately: a loading overlay appears at
+  // once and the ad layer waits/retries for an ad to load, instead of
+  // the old silent instant failure ("Bomb chap dile kore na").
+  void _rewardedWithFeedback(
+    String name, {
+    required VoidCallback onReward,
+    required VoidCallback onUnavailable,
+  }) {
+    if (_adBusy) return;
+    setState(() {
+      _adBusy = true;
+      _adLoadingName = name;
+    });
+    _playSfx('click');
     Ads.instance.showRewarded(
       onReward: () {
-        _adBusy = false;
-        if (mounted) apply();
+        if (!mounted) return;
+        setState(() {
+          _adBusy = false;
+          _adLoadingName = null;
+        });
+        onReward();
       },
       onUnavailable: () {
-        _adBusy = false;
-        if (mounted) _toast('Ad not ready yet — $name not used');
+        if (!mounted) return;
+        setState(() {
+          _adBusy = false;
+          _adLoadingName = null;
+        });
+        onUnavailable();
       },
+    );
+  }
+
+  void _powerUpWithAd(String name, VoidCallback apply) {
+    if (_adBusy || _clearing || _screen != Screen.game) return;
+    _rewardedWithFeedback(
+      name,
+      onReward: apply,
+      onUnavailable: () =>
+          _toast('Ad load hoyni — internet on kore abar $name tap korun'),
     );
   }
 
   void _tapBomb() {
     if (_bombMode) {
-      // Already paid for with an ad; tapping again just cancels aiming.
-      setState(() => _bombMode = false);
+      // Already unlocked by the ad and aiming. Tapping Bomb again
+      // must NOT silently cancel (that made it look broken): remind
+      // the player to tap the board. The banner's X cancels instead.
+      _playSfx('click');
+      _toast('Board-e tap korun — 5 cell blast hobe!');
       return;
     }
     _powerUpWithAd('Bomb', () {
-      setState(() { _bombMode = true; _selected = null; });
-      _toast('Tap the board to blast 3x3');
+      setState(() {
+        _bombMode = true;
+        _selected = null;
+      });
+      _playSfx('levelup');
+      _toast('Bomb ready! Board-e tap korun — 5 cell blast hobe');
     });
   }
 
+  void _cancelBomb() {
+    if (!_bombMode) return;
+    setState(() => _bombMode = false);
+    _playSfx('click');
+  }
+
+  // Blast exactly 5 cells (plus shape, see bombBlastCells) where the
+  // player taps after the rewarded ad. The 5 cells flash first, then
+  // vanish with the bomb sound, then the score lands — same rhythm
+  // as a line clear, so the blast is impossible to miss.
   void _useBomb(int row, int col) {
-    if (!_bombMode) return; // bomb mode is only entered after the ad
+    if (!_bombMode || _clearing) return; // only after the ad
     _saveSnapshot();
+    final oldLevel = _level;
+    final cells = bombBlastCells(row, col, n);
+    final clearedBlocks = cells.where((p) => _board[p.y][p.x] != null).length;
     setState(() {
-      for (var r = row - 1; r <= row + 1; r++) {
-        for (var c = col - 1; c <= col + 1; c++) {
-          if (r >= 0 && r < n && c >= 0 && c < n) _board[r][c] = null;
-        }
-      }
-      _bombMode = false; _score += 30;
+      _bombMode = false;
+      _clearing = true;
+      _clearingCells
+        ..clear()
+        ..addAll(cells.map((p) => p.y * n + p.x));
     });
     _playSfx('bomb');
-    _checkGameOver();
+    Future.delayed(const Duration(milliseconds: 420), () {
+      if (!mounted) return;
+      setState(() {
+        for (final p in cells) {
+          _board[p.y][p.x] = null;
+        }
+        _clearingCells.clear();
+        _clearing = false;
+        _score += clearedBlocks * 10;
+        if (_score > _best) _best = _score;
+      });
+      _toast('💥 $clearedBlocks block blast! +${clearedBlocks * 10}');
+      _afterMove(oldLevel);
+    });
   }
 
   void _useShuffle() {
@@ -658,7 +774,10 @@ class _GamePageState extends State<GamePage>
 
   void _useUndo() {
     if (_clearing) return;
-    if (_snapshot == null) { _toast('Nothing to undo'); return; }
+    if (_snapshot == null) {
+      _toast('Nothing to undo');
+      return;
+    }
     _powerUpWithAd('Undo', () {
       final s = _snapshot;
       if (s == null) return;
@@ -669,7 +788,8 @@ class _GamePageState extends State<GamePage>
         _combo = s['combo'] as int;
         _lines = s['lines'] as int;
         _moves = s['moves'] as int;
-        _selected = null; _snapshot = null;
+        _selected = null;
+        _snapshot = null;
       });
       _playSfx('click');
       _checkGameOver();
@@ -689,11 +809,9 @@ class _GamePageState extends State<GamePage>
   // is earned; points are added when the wheel stops.
   void _spinWithAd() {
     if (_adBusy || _spinning) return;
-    _adBusy = true;
-    Ads.instance.showRewarded(
+    _rewardedWithFeedback(
+      'Spin',
       onReward: () {
-        _adBusy = false;
-        if (!mounted) return;
         final index = pickSpinIndex(_rng);
         setState(() {
           _spinning = true;
@@ -703,10 +821,8 @@ class _GamePageState extends State<GamePage>
         });
         _playSfx('click');
       },
-      onUnavailable: () {
-        _adBusy = false;
-        if (mounted) _toast('Ad not ready yet — try again in a moment');
-      },
+      onUnavailable: () =>
+          _toast('Ad load hoyni — internet on kore abar try korun'),
     );
   }
 
@@ -725,12 +841,14 @@ class _GamePageState extends State<GamePage>
   }
 
   void _secondChance() {
-    Ads.instance.showRewarded(
+    _rewardedWithFeedback(
+      'Second Chance',
       onReward: () {
-        if (!mounted) return;
         setState(() {
           for (var r = n - 2; r < n; r++) {
-            for (var c = 0; c < n; c++) { _board[r][c] = null; }
+            for (var c = 0; c < n; c++) {
+              _board[r][c] = null;
+            }
           }
           _secondChanceUsed = true;
           _ending = false;
@@ -742,33 +860,52 @@ class _GamePageState extends State<GamePage>
         // (Second Chance is spent, so this cannot loop).
         _checkGameOver();
       },
-      onUnavailable: () {
-        if (mounted) _toast('Ad not ready yet, try again in a moment');
-      },
+      onUnavailable: () =>
+          _toast('Ad load hoyni — internet on kore abar try korun'),
     );
   }
 
   void _toast(String msg) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(msg), duration: const Duration(seconds: 2)),
+    // Floating, lifted above the bottom banner ad: the old default
+    // SnackBar sat behind/over the banner and was easy to miss, which
+    // made a failed Bomb tap look like nothing happened at all.
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(msg,
+            style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
+        duration: const Duration(seconds: 3),
+        behavior: SnackBarBehavior.floating,
+        margin: const EdgeInsets.fromLTRB(16, 0, 16, 76),
+        backgroundColor: const Color(0xFF3A2A7A),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+      ),
     );
   }
 
   Widget _glossyCell(Color color, double size) {
     return Container(
-      width: size, height: size,
+      width: size,
+      height: size,
       margin: const EdgeInsets.all(1.5),
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(size * 0.24),
         gradient: LinearGradient(
-          begin: Alignment.topLeft, end: Alignment.bottomRight,
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
           colors: [
             Color.lerp(color, Colors.white, 0.35)!,
             color,
             Color.lerp(color, Colors.black, 0.22)!,
           ],
         ),
-        boxShadow: [BoxShadow(color: color.withOpacity(0.45), blurRadius: 4, offset: const Offset(0, 2))],
+        boxShadow: [
+          BoxShadow(
+              color: color.withOpacity(0.45),
+              blurRadius: 4,
+              offset: const Offset(0, 2))
+        ],
       ),
       child: Align(
         alignment: Alignment.topCenter,
@@ -791,7 +928,8 @@ class _GamePageState extends State<GamePage>
       child: Stack(children: [
         for (final c in piece.cells)
           Positioned(
-            left: c.x * cell, top: c.y * cell,
+            left: c.x * cell,
+            top: c.y * cell,
             child: _glossyCell(kColors[piece.color], cell - 3),
           ),
       ]),
@@ -805,22 +943,36 @@ class _GamePageState extends State<GamePage>
         padding: const EdgeInsets.symmetric(vertical: 8),
         decoration: BoxDecoration(
           gradient: const LinearGradient(
-            begin: Alignment.topLeft, end: Alignment.bottomRight,
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
             colors: [Colors.white, Color(0xFFE7E2FF)],
           ),
           borderRadius: BorderRadius.circular(16),
           border: Border.all(color: Colors.white.withOpacity(0.7)),
-          boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.25), blurRadius: 8, offset: const Offset(0, 3))],
+          boxShadow: [
+            BoxShadow(
+                color: Colors.black.withOpacity(0.25),
+                blurRadius: 8,
+                offset: const Offset(0, 3))
+          ],
         ),
         child: Column(children: [
-          Text(label, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800, letterSpacing: 1.2, color: Color(0xFF6B6390))),
+          Text(label,
+              style: const TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: 1.2,
+                  color: Color(0xFF6B6390))),
           AnimatedSwitcher(
             duration: const Duration(milliseconds: 250),
             transitionBuilder: (child, anim) =>
                 ScaleTransition(scale: anim, child: child),
             child: Text(value,
                 key: ValueKey(value),
-                style: TextStyle(fontSize: 20, fontWeight: FontWeight.w900, color: valueColor)),
+                style: TextStyle(
+                    fontSize: 20,
+                    fontWeight: FontWeight.w900,
+                    color: valueColor)),
           ),
         ]),
       ),
@@ -842,7 +994,11 @@ class _GamePageState extends State<GamePage>
 
   void _toggleMusic() {
     setState(() => _musicOn = !_musicOn);
-    if (_musicOn) { _music.play(); } else { _music.pause(); }
+    if (_musicOn) {
+      _music.play();
+    } else {
+      _music.pause();
+    }
     _savePrefs();
   }
 
@@ -926,9 +1082,12 @@ class _GamePageState extends State<GamePage>
               child: ShaderMask(
                 shaderCallback: (bounds) => const LinearGradient(
                   colors: [
-                    Color(0xFFFF5C5C), Color(0xFFFFAA28),
-                    Color(0xFFFFDC3C), Color(0xFF46D26E),
-                    Color(0xFF32AAFF), Color(0xFFAA64FF),
+                    Color(0xFFFF5C5C),
+                    Color(0xFFFFAA28),
+                    Color(0xFFFFDC3C),
+                    Color(0xFF46D26E),
+                    Color(0xFF32AAFF),
+                    Color(0xFFAA64FF),
                   ],
                 ).createShader(bounds),
                 child: const Text('PRISM POP!',
@@ -945,8 +1104,7 @@ class _GamePageState extends State<GamePage>
               tween: Tween(begin: 0, end: 1),
               duration: const Duration(milliseconds: 1200),
               curve: Curves.easeOut,
-              builder: (context, t, child) =>
-                  Opacity(opacity: t, child: child),
+              builder: (context, t, child) => Opacity(opacity: t, child: child),
               child: const Text('Drag - Match - Pop!',
                   style: TextStyle(color: Colors.white70, fontSize: 16)),
             ),
@@ -968,8 +1126,10 @@ class _GamePageState extends State<GamePage>
                         height: 9,
                         decoration: const BoxDecoration(
                           gradient: LinearGradient(colors: [
-                            Color(0xFFFF5C5C), Color(0xFFFFAA28),
-                            Color(0xFF46D26E), Color(0xFF32AAFF),
+                            Color(0xFFFF5C5C),
+                            Color(0xFFFFAA28),
+                            Color(0xFF46D26E),
+                            Color(0xFF32AAFF),
                             Color(0xFFAA64FF),
                           ]),
                         ),
@@ -1041,9 +1201,12 @@ class _GamePageState extends State<GamePage>
                 ShaderMask(
                   shaderCallback: (bounds) => const LinearGradient(
                     colors: [
-                      Color(0xFFFF5C5C), Color(0xFFFFAA28),
-                      Color(0xFFFFDC3C), Color(0xFF46D26E),
-                      Color(0xFF32AAFF), Color(0xFFAA64FF),
+                      Color(0xFFFF5C5C),
+                      Color(0xFFFFAA28),
+                      Color(0xFFFFDC3C),
+                      Color(0xFF46D26E),
+                      Color(0xFF32AAFF),
+                      Color(0xFFAA64FF),
                     ],
                   ).createShader(bounds),
                   child: const Text('PRISM POP!',
@@ -1054,7 +1217,10 @@ class _GamePageState extends State<GamePage>
                           color: Colors.white,
                           letterSpacing: 1.5,
                           shadows: [
-                            Shadow(color: Colors.black38, blurRadius: 12, offset: Offset(0, 4)),
+                            Shadow(
+                                color: Colors.black38,
+                                blurRadius: 12,
+                                offset: Offset(0, 4)),
                           ])),
                 ),
                 const SizedBox(height: 6),
@@ -1065,13 +1231,15 @@ class _GamePageState extends State<GamePage>
                 // Glass stat pills: best score + spin points.
                 FittedBox(
                   fit: BoxFit.scaleDown,
-                  child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-                    _homePill(Icons.emoji_events, 'Best', '$_best',
-                        const Color(0xFFFFDC3C)),
-                    const SizedBox(width: 12),
-                    _homePill(Icons.star, 'Points', '$_points',
-                        const Color(0xFFFF5CA8)),
-                  ]),
+                  child: Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        _homePill(Icons.emoji_events, 'Best', '$_best',
+                            const Color(0xFFFFDC3C)),
+                        const SizedBox(width: 12),
+                        _homePill(Icons.star, 'Points', '$_points',
+                            const Color(0xFFFF5CA8)),
+                      ]),
                 ),
                 const SizedBox(height: 28),
                 // Big gradient PLAY with pulse glow.
@@ -1127,51 +1295,53 @@ class _GamePageState extends State<GamePage>
                   ),
                 ),
                 const SizedBox(height: 16),
-                FittedBox(fit: BoxFit.scaleDown, child:                 Material(
-                  color: Colors.transparent,
-                  child: InkWell(
-                    onTap: _openSpin,
-                    borderRadius: BorderRadius.circular(28),
-                    child: Ink(
-                      decoration: BoxDecoration(
+                FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Material(
+                      color: Colors.transparent,
+                      child: InkWell(
+                        onTap: _openSpin,
                         borderRadius: BorderRadius.circular(28),
-                        gradient: const LinearGradient(
-                          begin: Alignment.topLeft,
-                          end: Alignment.bottomRight,
-                          colors: [Color(0xFFFFC94D), Color(0xFFFF8A28)],
+                        child: Ink(
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(28),
+                            gradient: const LinearGradient(
+                              begin: Alignment.topLeft,
+                              end: Alignment.bottomRight,
+                              colors: [Color(0xFFFFC94D), Color(0xFFFF8A28)],
+                            ),
+                            boxShadow: [
+                              BoxShadow(
+                                  color:
+                                      const Color(0xFFFFAA28).withOpacity(0.45),
+                                  blurRadius: 16,
+                                  offset: const Offset(0, 6)),
+                            ],
+                          ),
+                          child: const Padding(
+                            padding: EdgeInsets.symmetric(
+                                horizontal: 34, vertical: 14),
+                            child:
+                                Row(mainAxisSize: MainAxisSize.min, children: [
+                              Icon(Icons.casino, color: Color(0xFF241B57)),
+                              SizedBox(width: 8),
+                              Text('Spin & Win Points',
+                                  style: TextStyle(
+                                      fontSize: 18,
+                                      fontWeight: FontWeight.w900,
+                                      color: Color(0xFF241B57))),
+                            ]),
+                          ),
                         ),
-                        boxShadow: [
-                          BoxShadow(
-                              color: const Color(0xFFFFAA28).withOpacity(0.45),
-                              blurRadius: 16,
-                              offset: const Offset(0, 6)),
-                        ],
                       ),
-                      child: const Padding(
-                        padding: EdgeInsets.symmetric(
-                            horizontal: 34, vertical: 14),
-                        child: Row(mainAxisSize: MainAxisSize.min, children: [
-                          Icon(Icons.casino, color: Color(0xFF241B57)),
-                          SizedBox(width: 8),
-                          Text('Spin & Win Points',
-                              style: TextStyle(
-                                  fontSize: 18,
-                                  fontWeight: FontWeight.w900,
-                                  color: Color(0xFF241B57))),
-                        ]),
-                      ),
-                    ),
-                  ),
-                )),
+                    )),
                 const SizedBox(height: 22),
                 // Separate Music / Sound glass toggles.
                 Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-                  _homeToggle(
-                      _musicOn ? Icons.music_note : Icons.music_off,
+                  _homeToggle(_musicOn ? Icons.music_note : Icons.music_off,
                       'Music', _musicOn, _toggleMusic),
                   const SizedBox(width: 12),
-                  _homeToggle(
-                      _soundOn ? Icons.volume_up : Icons.volume_off,
+                  _homeToggle(_soundOn ? Icons.volume_up : Icons.volume_off,
                       'Sound', _soundOn, _toggleSound),
                 ]),
                 const SizedBox(height: 20),
@@ -1208,8 +1378,7 @@ class _GamePageState extends State<GamePage>
     );
   }
 
-  Widget _homeToggle(
-      IconData icon, String label, bool on, VoidCallback onTap) {
+  Widget _homeToggle(IconData icon, String label, bool on, VoidCallback onTap) {
     return Material(
       color: Colors.transparent,
       child: InkWell(
@@ -1303,11 +1472,13 @@ class _GamePageState extends State<GamePage>
   }
 
   // Power-up button: each use costs one rewarded ad (AD badge).
-  Widget _powerButton(String label, IconData icon, Color color,
-      bool active, VoidCallback onTap) {
+  Widget _powerButton(String label, IconData icon, Color color, bool active,
+      VoidCallback onTap) {
+    final loading = _adBusy && _adLoadingName == label;
     return Expanded(
       child: GestureDetector(
         onTap: onTap,
+        behavior: HitTestBehavior.opaque,
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 180),
           margin: const EdgeInsets.symmetric(horizontal: 4),
@@ -1315,7 +1486,8 @@ class _GamePageState extends State<GamePage>
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(18),
             gradient: LinearGradient(
-              begin: Alignment.topLeft, end: Alignment.bottomRight,
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
               colors: active
                   ? [Color.lerp(color, Colors.white, 0.25)!, color]
                   : [
@@ -1327,7 +1499,12 @@ class _GamePageState extends State<GamePage>
               color: active ? Colors.white : color.withOpacity(0.75),
               width: active ? 2.2 : 1.4,
             ),
-            boxShadow: [BoxShadow(color: color.withOpacity(active ? 0.65 : 0.35), blurRadius: 12, offset: const Offset(0, 4))],
+            boxShadow: [
+              BoxShadow(
+                  color: color.withOpacity(active ? 0.65 : 0.35),
+                  blurRadius: 12,
+                  offset: const Offset(0, 4))
+            ],
           ),
           child: Column(mainAxisSize: MainAxisSize.min, children: [
             Stack(clipBehavior: Clip.none, children: [
@@ -1336,38 +1513,59 @@ class _GamePageState extends State<GamePage>
                 decoration: BoxDecoration(
                   shape: BoxShape.circle,
                   gradient: LinearGradient(
-                    begin: Alignment.topLeft, end: Alignment.bottomRight,
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
                     colors: [
                       Color.lerp(color, Colors.white, 0.45)!,
                       color,
                       Color.lerp(color, Colors.black, 0.2)!,
                     ],
                   ),
-                  boxShadow: [BoxShadow(color: color.withOpacity(0.6), blurRadius: 8, offset: const Offset(0, 3))],
+                  boxShadow: [
+                    BoxShadow(
+                        color: color.withOpacity(0.6),
+                        blurRadius: 8,
+                        offset: const Offset(0, 3))
+                  ],
                 ),
-                child: Icon(icon, size: 19, color: Colors.white),
+                child: loading
+                    ? const SizedBox(
+                        width: 19,
+                        height: 19,
+                        child: CircularProgressIndicator(
+                            strokeWidth: 2.5, color: Colors.white),
+                      )
+                    : Icon(icon, size: 19, color: Colors.white),
               ),
               Positioned(
-                right: -9, top: -6,
+                right: -9,
+                top: -6,
                 child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
                   decoration: BoxDecoration(
                     color: const Color(0xFFFFDC3C),
                     borderRadius: BorderRadius.circular(10),
-                    border: Border.all(color: const Color(0xFF241B57), width: 1.2),
+                    border:
+                        Border.all(color: const Color(0xFF241B57), width: 1.2),
                   ),
                   child: const Row(mainAxisSize: MainAxisSize.min, children: [
                     Icon(Icons.play_arrow, size: 10, color: Color(0xFF241B57)),
                     Text('AD',
-                        style: TextStyle(fontSize: 10, fontWeight: FontWeight.w900, color: Color(0xFF241B57))),
+                        style: TextStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w900,
+                            color: Color(0xFF241B57))),
                   ]),
                 ),
               ),
             ]),
             const SizedBox(height: 5),
-            Text(label,
+            Text(loading ? 'Ad loading…' : label,
                 style: const TextStyle(
-                  fontSize: 13, fontWeight: FontWeight.w900, letterSpacing: 0.4,
+                  fontSize: 13,
+                  fontWeight: FontWeight.w900,
+                  letterSpacing: 0.4,
                   color: Colors.white,
                 )),
           ]),
@@ -1379,80 +1577,84 @@ class _GamePageState extends State<GamePage>
   Widget _trayBox(int i, double boardSize, double cell) {
     final piece = _tray[i];
     final selected = _selected == i;
-    final accent = piece == null ? const Color(0xFF46D26E) : kColors[piece.color];
+    final accent =
+        piece == null ? const Color(0xFF46D26E) : kColors[piece.color];
     final boxW = boardSize / 3 - 12;
     // Fit every shape inside its box, including 4-wide and 3x3 pieces.
     final trayCell = piece == null
         ? cell * 0.62
         : min(cell * 0.62, min((boxW - 14) / piece.width, 74 / piece.height));
     return AnimatedContainer(
-        duration: const Duration(milliseconds: 180),
-        height: 96,
-        margin: const EdgeInsets.symmetric(horizontal: 4),
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(20),
-          gradient: LinearGradient(
-            begin: Alignment.topLeft, end: Alignment.bottomRight,
-            colors: selected
-                ? [const Color(0xFFFFF6D8), const Color(0xFFFFE3A3)]
-                : [
-                    Colors.white.withOpacity(0.22),
-                    Colors.white.withOpacity(0.07),
-                  ],
-          ),
-          border: Border.all(
-            color: selected ? const Color(0xFFFFAA28) : accent.withOpacity(0.55),
-            width: selected ? 3 : 1.5,
-          ),
-          boxShadow: [
-            BoxShadow(
-              color: accent.withOpacity(selected ? 0.55 : 0.25),
-              blurRadius: selected ? 16 : 9,
-              offset: const Offset(0, 5),
-            ),
-          ],
+      duration: const Duration(milliseconds: 180),
+      height: 96,
+      margin: const EdgeInsets.symmetric(horizontal: 4),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(20),
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: selected
+              ? [const Color(0xFFFFF6D8), const Color(0xFFFFE3A3)]
+              : [
+                  Colors.white.withOpacity(0.22),
+                  Colors.white.withOpacity(0.07),
+                ],
         ),
-        child: Stack(children: [
-          // Soft inner glow in the piece colour.
-          Positioned.fill(
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(20),
-                gradient: RadialGradient(
-                  center: const Alignment(0, -0.4),
-                  radius: 1.1,
-                  colors: [accent.withOpacity(0.20), Colors.transparent],
-                ),
+        border: Border.all(
+          color: selected ? const Color(0xFFFFAA28) : accent.withOpacity(0.55),
+          width: selected ? 3 : 1.5,
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: accent.withOpacity(selected ? 0.55 : 0.25),
+            blurRadius: selected ? 16 : 9,
+            offset: const Offset(0, 5),
+          ),
+        ],
+      ),
+      child: Stack(children: [
+        // Soft inner glow in the piece colour.
+        Positioned.fill(
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(20),
+              gradient: RadialGradient(
+                center: const Alignment(0, -0.4),
+                radius: 1.1,
+                colors: [accent.withOpacity(0.20), Colors.transparent],
               ),
             ),
           ),
-          Center(
-            child: piece == null
-                ? Container(
-                    padding: const EdgeInsets.all(9),
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: const Color(0xFF46D26E).withOpacity(0.18),
-                      border: Border.all(color: const Color(0xFF46D26E), width: 2),
-                    ),
-                    child: const Icon(Icons.check, size: 24, color: Color(0xFF46D26E)),
-                  )
-                : Listener(
-                    // Raw pointer: drag starts the instant the finger
-                    // touches - no long-press hold, no arena delay -
-                    // even while the banner is loading or offline.
-                    behavior: HitTestBehavior.opaque,
-                    onPointerDown: (e) => _pointerDown(i, e),
-                    onPointerMove: (e) => _pointerMove(i, e),
-                    onPointerUp: (e) => _pointerUp(i, e),
-                    onPointerCancel: (e) => _pointerCancel(i, e),
-                    child: Opacity(
-                      opacity: _dragIndex == i ? 0.30 : 1.0,
-                      child: _pieceWidget(piece, trayCell),
-                    ),
+        ),
+        Center(
+          child: piece == null
+              ? Container(
+                  padding: const EdgeInsets.all(9),
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: const Color(0xFF46D26E).withOpacity(0.18),
+                    border:
+                        Border.all(color: const Color(0xFF46D26E), width: 2),
                   ),
-          ),
-        ]),
+                  child: const Icon(Icons.check,
+                      size: 24, color: Color(0xFF46D26E)),
+                )
+              : Listener(
+                  // Raw pointer: drag starts the instant the finger
+                  // touches - no long-press hold, no arena delay -
+                  // even while the banner is loading or offline.
+                  behavior: HitTestBehavior.opaque,
+                  onPointerDown: (e) => _pointerDown(i, e),
+                  onPointerMove: (e) => _pointerMove(i, e),
+                  onPointerUp: (e) => _pointerUp(i, e),
+                  onPointerCancel: (e) => _pointerCancel(i, e),
+                  child: Opacity(
+                    opacity: _dragIndex == i ? 0.30 : 1.0,
+                    child: _pieceWidget(piece, trayCell),
+                  ),
+                ),
+        ),
+      ]),
     );
   }
 
@@ -1467,25 +1669,43 @@ class _GamePageState extends State<GamePage>
             child: FittedBox(
               fit: BoxFit.scaleDown,
               alignment: Alignment.centerLeft,
-              child: Text('PRISM POP!', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w900, color: Colors.white)),
+              child: Text('PRISM POP!',
+                  style: TextStyle(
+                      fontSize: 22,
+                      fontWeight: FontWeight.w900,
+                      color: Colors.white)),
             ),
           ),
           for (final b in [
-            IconButton(onPressed: _openSpin, icon: const Icon(Icons.casino, color: Color(0xFFFFDC3C))),
-            IconButton(onPressed: () => setState(() => _screen = Screen.home), icon: const Icon(Icons.home, color: Colors.white)),
-            IconButton(onPressed: _toggleMusic, icon: Icon(_musicOn ? Icons.music_note : Icons.music_off, color: Colors.white)),
-            IconButton(onPressed: _toggleSound, icon: Icon(_soundOn ? Icons.volume_up : Icons.volume_off, color: Colors.white)),
-            IconButton(onPressed: _newGame, icon: const Icon(Icons.refresh, color: Colors.white)),
+            IconButton(
+                onPressed: _openSpin,
+                icon: const Icon(Icons.casino, color: Color(0xFFFFDC3C))),
+            IconButton(
+                onPressed: () => setState(() => _screen = Screen.home),
+                icon: const Icon(Icons.home, color: Colors.white)),
+            IconButton(
+                onPressed: _toggleMusic,
+                icon: Icon(_musicOn ? Icons.music_note : Icons.music_off,
+                    color: Colors.white)),
+            IconButton(
+                onPressed: _toggleSound,
+                icon: Icon(_soundOn ? Icons.volume_up : Icons.volume_off,
+                    color: Colors.white)),
+            IconButton(
+                onPressed: _newGame,
+                icon: const Icon(Icons.refresh, color: Colors.white)),
           ])
-            SizedBox(width: 40, child: IconButtonTheme(
-              data: const IconButtonThemeData(
-                style: ButtonStyle(
-                  padding: WidgetStatePropertyAll(EdgeInsets.zero),
-                  minimumSize: WidgetStatePropertyAll(Size(40, 40)),
-                ),
-              ),
-              child: b,
-            )),
+            SizedBox(
+                width: 40,
+                child: IconButtonTheme(
+                  data: const IconButtonThemeData(
+                    style: ButtonStyle(
+                      padding: WidgetStatePropertyAll(EdgeInsets.zero),
+                      minimumSize: WidgetStatePropertyAll(Size(40, 40)),
+                    ),
+                  ),
+                  child: b,
+                )),
         ]),
       ),
       Padding(
@@ -1527,7 +1747,8 @@ class _GamePageState extends State<GamePage>
               duration: const Duration(milliseconds: 500),
               curve: Curves.easeOutCubic,
               builder: (context, v, _) => LinearProgressIndicator(
-                value: v, minHeight: 9,
+                value: v,
+                minHeight: 9,
                 backgroundColor: Colors.white24,
                 valueColor:
                     const AlwaysStoppedAnimation<Color>(Color(0xFF46D26E)),
@@ -1544,91 +1765,175 @@ class _GamePageState extends State<GamePage>
         child: CustomPaint(
           painter: _RotatingBorderPainter(_borderAnim),
           child: Container(
-            width: boardSize + 12, height: boardSize + 12,
+            width: boardSize + 12,
+            height: boardSize + 12,
             padding: const EdgeInsets.all(6),
             child: Container(
-          decoration: BoxDecoration(color: const Color(0xFF342A6E), borderRadius: BorderRadius.circular(18)),
-          child: Stack(children: [
-            RepaintBoundary(child: SizedBox(
-                key: _boardKey, width: boardSize, height: boardSize,
-                child: GridView.builder(
-                  physics: const NeverScrollableScrollPhysics(),
-                  gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: n),
-                  itemCount: n * n,
-                  itemBuilder: (context, index) {
-                    final r = index ~/ n, c = index % n;
-                    final value = _board[r][c];
-                    return GestureDetector(
-                      onTap: () {
-                        if (_bombMode) {
-                          _useBomb(r, c);
-                        } else if (_selected != null) {
-                          _place(_selected!, r, c);
+              decoration: BoxDecoration(
+                  color: const Color(0xFF342A6E),
+                  borderRadius: BorderRadius.circular(18)),
+              child: Stack(children: [
+                RepaintBoundary(
+                    child: SizedBox(
+                  key: _boardKey,
+                  width: boardSize,
+                  height: boardSize,
+                  child: GridView.builder(
+                    physics: const NeverScrollableScrollPhysics(),
+                    gridDelegate:
+                        const SliverGridDelegateWithFixedCrossAxisCount(
+                            crossAxisCount: n),
+                    itemCount: n * n,
+                    itemBuilder: (context, index) {
+                      final r = index ~/ n, c = index % n;
+                      final value = _board[r][c];
+                      return GestureDetector(
+                        onTap: () {
+                          if (_bombMode) {
+                            _useBomb(r, c);
+                          } else if (_selected != null) {
+                            _place(_selected!, r, c);
+                          }
+                        },
+                        child: Stack(children: [
+                          value == null
+                              ? Container(
+                                  margin: const EdgeInsets.all(1.5),
+                                  decoration: BoxDecoration(
+                                      color: const Color(0xFF453A85),
+                                      borderRadius: BorderRadius.circular(8)),
+                                )
+                              : _glossyCell(kColors[value], cell - 3),
+                          // Bomb aiming: filled cells glow red as targets.
+                          if (_bombMode && value != null)
+                            Container(
+                              margin: const EdgeInsets.all(1.5),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(
+                                    color: const Color(0xFFFF5C5C), width: 2),
+                                boxShadow: [
+                                  BoxShadow(
+                                    color: const Color(0xFFFF5C5C)
+                                        .withOpacity(0.55),
+                                    blurRadius: 8,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          if (_clearingCells.contains(index))
+                            AnimatedContainer(
+                              duration: const Duration(milliseconds: 200),
+                              margin: const EdgeInsets.all(1.5),
+                              decoration: BoxDecoration(
+                                color: Colors.white.withOpacity(0.75),
+                                borderRadius: BorderRadius.circular(8),
+                                border:
+                                    Border.all(color: Colors.white, width: 2.5),
+                                boxShadow: [
+                                  BoxShadow(
+                                    color: const Color(0xFFFFDC3C)
+                                        .withOpacity(0.95),
+                                    blurRadius: 16,
+                                    spreadRadius: 2,
+                                  ),
+                                ],
+                              ),
+                            ),
+                        ]),
+                      );
+                    },
+                  ),
+                )),
+                // Ghost preview + gold line glow: repainted alone via
+                // ValueNotifier while dragging; board cells never rebuild.
+                Positioned.fill(
+                  child: IgnorePointer(
+                    child: ValueListenableBuilder<({int row, int col})?>(
+                      valueListenable: _hover,
+                      builder: (context, hover, _) {
+                        final piece =
+                            _dragIndex == null ? null : _tray[_dragIndex!];
+                        if (hover == null || piece == null) {
+                          return const SizedBox.shrink();
                         }
+                        final valid = _canPlace(piece, hover.row, hover.col);
+                        final glow = valid
+                            ? _wouldClear(piece, hover.row, hover.col)
+                            : (rows: <int>{}, cols: <int>{});
+                        return CustomPaint(
+                          painter: _GhostPainter(
+                            piece: piece,
+                            row: hover.row,
+                            col: hover.col,
+                            valid: valid,
+                            glowRows: glow.rows,
+                            glowCols: glow.cols,
+                            cell: cell,
+                            n: n,
+                          ),
+                        );
                       },
-                      child: Stack(children: [
-                        value == null
-                            ? Container(
-                                margin: const EdgeInsets.all(1.5),
-                                decoration: BoxDecoration(color: const Color(0xFF453A85), borderRadius: BorderRadius.circular(8)),
-                              )
-                            : _glossyCell(kColors[value], cell - 3),
-                        if (_clearingCells.contains(index))
-                          AnimatedContainer(
-                            duration: const Duration(milliseconds: 200),
-                            margin: const EdgeInsets.all(1.5),
-                            decoration: BoxDecoration(
-                              color: Colors.white.withOpacity(0.75),
-                              borderRadius: BorderRadius.circular(8),
-                              border: Border.all(color: Colors.white, width: 2.5),
-                              boxShadow: [
-                                BoxShadow(
-                                  color: const Color(0xFFFFDC3C)
-                                      .withOpacity(0.95),
-                                  blurRadius: 16,
-                                  spreadRadius: 2,
-                                ),
-                              ],
+                    ),
+                  ),
+                ),
+                // Bomb aiming banner (after the rewarded ad): tells the
+                // player exactly what to do next, with an X to cancel.
+                if (_bombMode)
+                  Positioned(
+                    top: 8, left: 8, right: 8,
+                    // Tapping the banner itself blasts the top-centre
+                    // 5 cells, so it never blocks a board tap silently.
+                    child: GestureDetector(
+                      onTap: () => _useBomb(0, n ~/ 2),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 12, vertical: 8),
+                        decoration: BoxDecoration(
+                          gradient: const LinearGradient(colors: [
+                            Color(0xFFFF5C5C),
+                            Color(0xFFFFAA28),
+                          ]),
+                          borderRadius: BorderRadius.circular(16),
+                          border: Border.all(color: Colors.white, width: 1.6),
+                          boxShadow: [
+                            BoxShadow(
+                                color:
+                                    const Color(0xFFFF5C5C).withOpacity(0.65),
+                                blurRadius: 14,
+                                offset: const Offset(0, 4)),
+                          ],
+                        ),
+                        child: Row(children: [
+                          const Text('💣', style: TextStyle(fontSize: 20)),
+                          const SizedBox(width: 8),
+                          const Expanded(
+                            child: Text(
+                              'Board-e tap korun — 5 cell blast hobe!',
+                              style: TextStyle(
+                                  fontSize: 15,
+                                  fontWeight: FontWeight.w900,
+                                  color: Colors.white),
                             ),
                           ),
-                      ]),
-                    );
-                  },
-                ),
-              )),
-            // Ghost preview + gold line glow: repainted alone via
-            // ValueNotifier while dragging; board cells never rebuild.
-            Positioned.fill(
-              child: IgnorePointer(
-                child: ValueListenableBuilder<({int row, int col})?>(
-                  valueListenable: _hover,
-                  builder: (context, hover, _) {
-                    final piece =
-                        _dragIndex == null ? null : _tray[_dragIndex!];
-                    if (hover == null || piece == null) {
-                      return const SizedBox.shrink();
-                    }
-                    final valid = _canPlace(piece, hover.row, hover.col);
-                    final glow = valid
-                        ? _wouldClear(piece, hover.row, hover.col)
-                        : (rows: <int>{}, cols: <int>{});
-                    return CustomPaint(
-                      painter: _GhostPainter(
-                        piece: piece,
-                        row: hover.row,
-                        col: hover.col,
-                        valid: valid,
-                        glowRows: glow.rows,
-                        glowCols: glow.cols,
-                        cell: cell,
-                        n: n,
+                          GestureDetector(
+                            onTap: _cancelBomb,
+                            behavior: HitTestBehavior.opaque,
+                            child: Container(
+                              padding: const EdgeInsets.all(4),
+                              decoration: BoxDecoration(
+                                color: Colors.black.withOpacity(0.25),
+                                shape: BoxShape.circle,
+                              ),
+                              child: const Icon(Icons.close,
+                                  size: 18, color: Colors.white),
+                            ),
+                          ),
+                        ]),
                       ),
-                    );
-                  },
-                ),
-              ),
-            ),
-          ]),
+                    ),
+                  ),
+              ]),
             ),
           ),
         ),
@@ -1637,16 +1942,20 @@ class _GamePageState extends State<GamePage>
       Padding(
         padding: const EdgeInsets.symmetric(horizontal: 8),
         child: Row(children: [
-          for (var i = 0; i < 3; i++) Expanded(child: _trayBox(i, boardSize, cell)),
+          for (var i = 0; i < 3; i++)
+            Expanded(child: _trayBox(i, boardSize, cell)),
         ]),
       ),
       const SizedBox(height: 10),
       Padding(
         padding: const EdgeInsets.symmetric(horizontal: 8),
         child: Row(children: [
-          _powerButton('Bomb', Icons.bolt, const Color(0xFFFF5C5C), _bombMode, _tapBomb),
-          _powerButton('Shuffle', Icons.shuffle, const Color(0xFF32AAFF), false, _useShuffle),
-          _powerButton('Undo', Icons.undo, const Color(0xFFAA64FF), false, _useUndo),
+          _powerButton(
+              'Bomb', Icons.bolt, const Color(0xFFFF5C5C), _bombMode, _tapBomb),
+          _powerButton('Shuffle', Icons.shuffle, const Color(0xFF32AAFF), false,
+              _useShuffle),
+          _powerButton(
+              'Undo', Icons.undo, const Color(0xFFAA64FF), false, _useUndo),
         ]),
       ),
       const Spacer(),
@@ -1660,17 +1969,26 @@ class _GamePageState extends State<GamePage>
         padding: const EdgeInsets.fromLTRB(10, 8, 10, 0),
         child: Row(children: [
           IconButton(
-            onPressed: _spinning
-                ? null
-                : () => setState(() => _screen = _spinReturn),
+            onPressed:
+                _spinning ? null : () => setState(() => _screen = _spinReturn),
             icon: const Icon(Icons.arrow_back, color: Colors.white),
           ),
-          const Text('SPIN & WIN', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w900, color: Colors.white)),
+          const Text('SPIN & WIN',
+              style: TextStyle(
+                  fontSize: 22,
+                  fontWeight: FontWeight.w900,
+                  color: Colors.white)),
           const Spacer(),
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
-            decoration: BoxDecoration(color: const Color(0xFFFFDC3C), borderRadius: BorderRadius.circular(18)),
-            child: Text('⭐ $_points pts', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w900, color: Color(0xFF241B57))),
+            decoration: BoxDecoration(
+                color: const Color(0xFFFFDC3C),
+                borderRadius: BorderRadius.circular(18)),
+            child: Text('⭐ $_points pts',
+                style: const TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w900,
+                    color: Color(0xFF241B57))),
           ),
         ]),
       ),
@@ -1682,24 +2000,33 @@ class _GamePageState extends State<GamePage>
           curve: Curves.easeOutCubic,
           onEnd: _onWheelStopped,
           child: Container(
-            width: size, height: size,
+            width: size,
+            height: size,
             decoration: BoxDecoration(
               shape: BoxShape.circle,
               border: Border.all(color: Colors.white, width: 6),
-              boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.45), blurRadius: 24, offset: const Offset(0, 10))],
+              boxShadow: [
+                BoxShadow(
+                    color: Colors.black.withOpacity(0.45),
+                    blurRadius: 24,
+                    offset: const Offset(0, 10))
+              ],
             ),
             child: CustomPaint(painter: _WheelPainter()),
           ),
         ),
         const Positioned(
           top: -14,
-          child: Icon(Icons.arrow_drop_down, size: 52, color: Color(0xFFFFDC3C)),
+          child:
+              Icon(Icons.arrow_drop_down, size: 52, color: Color(0xFFFFDC3C)),
         ),
         Positioned(
           top: size / 2 - 30,
           child: Container(
-            width: 60, height: 60,
-            decoration: const BoxDecoration(color: Colors.white, shape: BoxShape.circle),
+            width: 60,
+            height: 60,
+            decoration: const BoxDecoration(
+                color: Colors.white, shape: BoxShape.circle),
             child: const Icon(Icons.star, size: 34, color: Color(0xFFFFAA28)),
           ),
         ),
@@ -1708,8 +2035,11 @@ class _GamePageState extends State<GamePage>
       SizedBox(
         height: 30,
         child: Text(
-          _spinning ? 'Spinning…' : (_spinMessage ?? 'Watch an ad, spin, win points!'),
-          style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w900, color: Colors.white),
+          _spinning
+              ? 'Spinning…'
+              : (_spinMessage ?? 'Watch an ad, spin, win points!'),
+          style: const TextStyle(
+              fontSize: 20, fontWeight: FontWeight.w900, color: Colors.white),
         ),
       ),
       const SizedBox(height: 12),
@@ -1723,7 +2053,8 @@ class _GamePageState extends State<GamePage>
           foregroundColor: Colors.white,
           disabledBackgroundColor: Colors.white24,
           padding: const EdgeInsets.symmetric(horizontal: 40, vertical: 16),
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(28)),
+          shape:
+              RoundedRectangleBorder(borderRadius: BorderRadius.circular(28)),
           elevation: 8,
         ),
       ),
@@ -1735,8 +2066,16 @@ class _GamePageState extends State<GamePage>
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 4),
       child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-        Text(label, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: Color(0xFF6B6390))),
-        Text(value, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w900, color: Color(0xFF241B57))),
+        Text(label,
+            style: const TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.w700,
+                color: Color(0xFF6B6390))),
+        Text(value,
+            style: const TextStyle(
+                fontSize: 18,
+                fontWeight: FontWeight.w900,
+                color: Color(0xFF241B57))),
       ]),
     );
   }
@@ -1746,13 +2085,17 @@ class _GamePageState extends State<GamePage>
     return Column(children: [
       const Spacer(),
       const Icon(Icons.emoji_events, size: 76, color: Color(0xFFFFDC3C)),
-      Text('★' * stars + '☆' * (3 - stars), style: const TextStyle(fontSize: 44, color: Color(0xFFFFDC3C))),
-      const Text('Game Over!', style: TextStyle(fontSize: 36, fontWeight: FontWeight.w900, color: Colors.white)),
+      Text('★' * stars + '☆' * (3 - stars),
+          style: const TextStyle(fontSize: 44, color: Color(0xFFFFDC3C))),
+      const Text('Game Over!',
+          style: TextStyle(
+              fontSize: 36, fontWeight: FontWeight.w900, color: Colors.white)),
       const SizedBox(height: 14),
       Container(
         margin: const EdgeInsets.symmetric(horizontal: 32),
         padding: const EdgeInsets.all(18),
-        decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(22)),
+        decoration: BoxDecoration(
+            color: Colors.white, borderRadius: BorderRadius.circular(22)),
         child: Column(children: [
           _endRow('Score', '$_score'),
           _endRow('Best', '$_best'),
@@ -1771,7 +2114,8 @@ class _GamePageState extends State<GamePage>
             backgroundColor: const Color(0xFFFF5CA8),
             foregroundColor: Colors.white,
             padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 14),
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+            shape:
+                RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
           ),
         ),
       const SizedBox(height: 12),
@@ -1781,15 +2125,18 @@ class _GamePageState extends State<GamePage>
           backgroundColor: const Color(0xFF46D26E),
           foregroundColor: Colors.white,
           padding: const EdgeInsets.symmetric(horizontal: 48, vertical: 16),
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(26)),
+          shape:
+              RoundedRectangleBorder(borderRadius: BorderRadius.circular(26)),
         ),
-        child: const Text('Play Again', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w900)),
+        child: const Text('Play Again',
+            style: TextStyle(fontSize: 22, fontWeight: FontWeight.w900)),
       ),
       const SizedBox(height: 12),
       Row(mainAxisAlignment: MainAxisAlignment.center, children: [
         _toggleButton(Icons.casino, 'Spin & Win', _openSpin),
         const SizedBox(width: 12),
-        _toggleButton(Icons.home, 'Home', () => setState(() => _screen = Screen.home)),
+        _toggleButton(
+            Icons.home, 'Home', () => setState(() => _screen = Screen.home)),
       ]),
       const Spacer(),
     ]);
@@ -1806,7 +2153,8 @@ class _GamePageState extends State<GamePage>
         Container(
           decoration: const BoxDecoration(
             gradient: LinearGradient(
-              begin: Alignment.topLeft, end: Alignment.bottomRight,
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
               colors: [Color(0xFF4A2E8A), Color(0xFF241B57), Color(0xFF120B33)],
             ),
           ),
@@ -1820,24 +2168,29 @@ class _GamePageState extends State<GamePage>
             final h = MediaQuery.of(context).size.height;
             Widget orb(double x, double y, double size, Color color) =>
                 Positioned(
-                  left: x * w, top: y * h,
+                  left: x * w,
+                  top: y * h,
                   child: Container(
-                    width: size, height: size,
+                    width: size,
+                    height: size,
                     decoration: BoxDecoration(
                       shape: BoxShape.circle,
                       gradient: RadialGradient(colors: [
-                        color.withOpacity(0.35), Colors.transparent,
+                        color.withOpacity(0.35),
+                        Colors.transparent,
                       ]),
                     ),
                   ),
                 );
             Widget block(double x, double y, double size, int color) =>
                 Positioned(
-                  left: x * w, top: y * h,
+                  left: x * w,
+                  top: y * h,
                   child: Transform.rotate(
                     angle: 0.25,
                     child: Opacity(
-                        opacity: 0.35, child: _glossyCell(kColors[color], size)),
+                        opacity: 0.35,
+                        child: _glossyCell(kColors[color], size)),
                   ),
                 );
             return Stack(children: [
@@ -1857,25 +2210,25 @@ class _GamePageState extends State<GamePage>
           child: Column(children: [
             Expanded(
               child: AnimatedSwitcher(
-            duration: const Duration(milliseconds: 350),
-            switchInCurve: Curves.easeOutCubic,
-            transitionBuilder: (child, anim) => FadeTransition(
-              opacity: anim,
-              child: ScaleTransition(
-                scale: Tween(begin: 0.97, end: 1.0).animate(anim),
-                child: child,
-              ),
-            ),
-              child: KeyedSubtree(
-                key: ValueKey(_screen),
-                child: switch (_screen) {
-                  Screen.splash => _splashScreen(),
-                  Screen.home => _homeScreen(),
-                  Screen.game => _gameScreen(boardSize),
-                  Screen.end => _endScreen(),
-                  Screen.spin => _spinScreen(),
-                },
-              ),
+                duration: const Duration(milliseconds: 350),
+                switchInCurve: Curves.easeOutCubic,
+                transitionBuilder: (child, anim) => FadeTransition(
+                  opacity: anim,
+                  child: ScaleTransition(
+                    scale: Tween(begin: 0.97, end: 1.0).animate(anim),
+                    child: child,
+                  ),
+                ),
+                child: KeyedSubtree(
+                  key: ValueKey(_screen),
+                  child: switch (_screen) {
+                    Screen.splash => _splashScreen(),
+                    Screen.home => _homeScreen(),
+                    Screen.game => _gameScreen(boardSize),
+                    Screen.end => _endScreen(),
+                    Screen.spin => _spinScreen(),
+                  },
+                ),
               ),
             ),
             // ONE persistent banner for every screen: it loads once at
@@ -1915,6 +2268,57 @@ class _GamePageState extends State<GamePage>
             );
           },
         ),
+        // Rewarded-ad loading overlay: tapping Bomb/Shuffle/Undo/Spin
+        // shows this immediately while the ad loads (retrying in the
+        // background), so the tap never looks like it did nothing.
+        // The full-screen ad itself covers this once it shows.
+        if (_adBusy)
+          Positioned.fill(
+            child: ColoredBox(
+              color: Colors.black.withOpacity(0.45),
+              child: Center(
+                child: Container(
+                  margin: const EdgeInsets.symmetric(horizontal: 40),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 28, vertical: 24),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF2E2270),
+                    borderRadius: BorderRadius.circular(24),
+                    border: Border.all(
+                        color: Colors.white.withOpacity(0.35), width: 1.4),
+                    boxShadow: [
+                      BoxShadow(
+                          color: Colors.black.withOpacity(0.5),
+                          blurRadius: 24,
+                          offset: const Offset(0, 10)),
+                    ],
+                  ),
+                  child: Column(mainAxisSize: MainAxisSize.min, children: [
+                    const CircularProgressIndicator(
+                        color: Color(0xFFFFDC3C), strokeWidth: 4),
+                    const SizedBox(height: 16),
+                    Text(
+                      '${_adLoadingName ?? 'Power-up'} ad load hocche…',
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                          fontSize: 19,
+                          fontWeight: FontWeight.w900,
+                          color: Colors.white),
+                    ),
+                    const SizedBox(height: 6),
+                    const Text(
+                      'Ad dekhlei unlock hobe',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w700,
+                          color: Colors.white70),
+                    ),
+                  ]),
+                ),
+              ),
+            ),
+          ),
       ]),
     );
   }
@@ -1928,16 +2332,20 @@ class _RotatingBorderPainter extends CustomPainter {
   final Animation<double> animation;
 
   static const _colors = [
-    Color(0xFFFF5C5C), Color(0xFFFFAA28), Color(0xFFFFDC3C),
-    Color(0xFF46D26E), Color(0xFF32AAFF), Color(0xFFAA64FF),
+    Color(0xFFFF5C5C),
+    Color(0xFFFFAA28),
+    Color(0xFFFFDC3C),
+    Color(0xFF46D26E),
+    Color(0xFF32AAFF),
+    Color(0xFFAA64FF),
     Color(0xFFFF5C5C),
   ];
 
   @override
   void paint(Canvas canvas, Size size) {
     final rect = Offset.zero & size;
-    final rrect = RRect.fromRectAndRadius(
-        rect.deflate(3), const Radius.circular(22));
+    final rrect =
+        RRect.fromRectAndRadius(rect.deflate(3), const Radius.circular(22));
     final gradient = SweepGradient(
       colors: _colors,
       transform: GradientRotation(animation.value * 2 * pi),
@@ -2022,8 +2430,11 @@ class _GhostPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _GhostPainter old) =>
-      old.row != row || old.col != col || old.valid != valid ||
-      old.piece != piece || old.cell != cell;
+      old.row != row ||
+      old.col != col ||
+      old.valid != valid ||
+      old.piece != piece ||
+      old.cell != cell;
 }
 
 /// Paints the 8 coloured spin-wheel segments with their point labels.
@@ -2038,8 +2449,8 @@ class _WheelPainter extends CustomPainter {
     final rect = Rect.fromCircle(center: center, radius: radius);
     for (var i = 0; i < kSpinPoints.length; i++) {
       final start = -pi / 2 + i * seg;
-      canvas.drawArc(rect, start, seg, true,
-          Paint()..color = kColors[i % kColors.length]);
+      canvas.drawArc(
+          rect, start, seg, true, Paint()..color = kColors[i % kColors.length]);
       canvas.drawArc(
           rect,
           start,

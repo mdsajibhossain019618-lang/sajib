@@ -21,40 +21,111 @@ class Ads {
 
   InterstitialAd? _interstitial;
   RewardedAd? _rewarded;
-  bool _started = false;
+  bool _initialized = false;
+  Future<void>? _initFuture;
+  Future<bool>? _rewardedLoading;
+  Future<bool>? _interstitialLoading;
+  Timer? _rewardedRetry;
+  Timer? _interstitialRetry;
+  int _rewardedFailures = 0;
+  int _interstitialFailures = 0;
 
-  Future<void> init() async {
-    if (_started) return;
-    _started = true;
-    try {
-      await MobileAds.instance.initialize();
+  Future<void> init() {
+    if (_initialized) {
       _loadInterstitial();
       _loadRewarded();
-    } catch (_) {
-      // Ads must never stop the game from running.
+      return Future.value();
     }
+    // Join an in-flight init; a failed init clears the future so a
+    // later tap (e.g. Bomb) can retry instead of being stuck forever
+    // because the first attempt happened offline.
+    return _initFuture ??= () async {
+      try {
+        await MobileAds.instance.initialize();
+        _initialized = true;
+        _loadInterstitial();
+        _loadRewarded();
+      } catch (_) {
+        // Ads must never stop the game from running.
+        _initFuture = null;
+      }
+    }();
   }
 
-  void _loadInterstitial() {
+  Duration _retryWait(int failures) => failures <= 1
+      ? const Duration(seconds: 5)
+      : failures == 2
+          ? const Duration(seconds: 15)
+          : failures == 3
+              ? const Duration(seconds: 30)
+              : const Duration(minutes: 1);
+
+  // Load (or join the in-flight load of) the next interstitial.
+  // A failed load retries by itself with backoff: previously one
+  // offline failure at startup meant no full-screen ad ever loaded
+  // again until the player tapped a power-up, and that tap then
+  // failed instantly with nothing visibly happening.
+  Future<bool> _loadInterstitial() {
+    if (_interstitial != null) return Future.value(true);
+    final inFlight = _interstitialLoading;
+    if (inFlight != null) return inFlight;
+    _interstitialRetry?.cancel();
+    final completer = Completer<bool>();
+    _interstitialLoading = completer.future;
     InterstitialAd.load(
       adUnitId: interstitialUnit,
       request: const AdRequest(),
       adLoadCallback: InterstitialAdLoadCallback(
-        onAdLoaded: (ad) => _interstitial = ad,
-        onAdFailedToLoad: (_) => _interstitial = null,
+        onAdLoaded: (ad) {
+          _interstitial = ad;
+          _interstitialFailures = 0;
+          _interstitialLoading = null;
+          if (!completer.isCompleted) completer.complete(true);
+        },
+        onAdFailedToLoad: (_) {
+          _interstitial = null;
+          _interstitialLoading = null;
+          _interstitialFailures++;
+          _interstitialRetry?.cancel();
+          _interstitialRetry =
+              Timer(_retryWait(_interstitialFailures), _loadInterstitial);
+          if (!completer.isCompleted) completer.complete(false);
+        },
       ),
     );
+    return completer.future;
   }
 
-  void _loadRewarded() {
+  // Same self-retrying load for the rewarded ad (Bomb / Shuffle /
+  // Undo / Spin / Second Chance all depend on this one).
+  Future<bool> _loadRewarded() {
+    if (_rewarded != null) return Future.value(true);
+    final inFlight = _rewardedLoading;
+    if (inFlight != null) return inFlight;
+    _rewardedRetry?.cancel();
+    final completer = Completer<bool>();
+    _rewardedLoading = completer.future;
     RewardedAd.load(
       adUnitId: rewardedUnit,
       request: const AdRequest(),
       rewardedAdLoadCallback: RewardedAdLoadCallback(
-        onAdLoaded: (ad) => _rewarded = ad,
-        onAdFailedToLoad: (_) => _rewarded = null,
+        onAdLoaded: (ad) {
+          _rewarded = ad;
+          _rewardedFailures = 0;
+          _rewardedLoading = null;
+          if (!completer.isCompleted) completer.complete(true);
+        },
+        onAdFailedToLoad: (_) {
+          _rewarded = null;
+          _rewardedLoading = null;
+          _rewardedFailures++;
+          _rewardedRetry?.cancel();
+          _rewardedRetry = Timer(_retryWait(_rewardedFailures), _loadRewarded);
+          if (!completer.isCompleted) completer.complete(false);
+        },
       ),
     );
+    return completer.future;
   }
 
   // Full-screen ad every 10 levels (reaching level 10, 20, 30...).
@@ -67,57 +138,116 @@ class Ads {
       return;
     }
     _interstitial = null;
+    var settled = false;
+    void finish() {
+      if (settled) return;
+      settled = true;
+      _loadInterstitial();
+      done();
+    }
+
     ad.fullScreenContentCallback = FullScreenContentCallback(
+      onAdShowedFullScreenContent: (_) =>
+          Backend.instance.log('ad_interstitial'),
       onAdDismissedFullScreenContent: (ad) {
         ad.dispose();
-        _loadInterstitial();
-        done();
+        finish();
       },
       onAdFailedToShowFullScreenContent: (ad, _) {
         ad.dispose();
-        _loadInterstitial();
-        done();
+        finish();
       },
     );
-    Backend.instance.log('ad_interstitial');
-    ad.show();
+    try {
+      ad.show();
+    } catch (_) {
+      finish();
+    }
   }
 
-  // Rewarded ad for Second Chance / extra power-up. [onReward] runs only
-  // when the user actually earns the reward; [onUnavailable] otherwise.
-  void showRewarded({
+  // Rewarded ad for Bomb / Shuffle / Undo / Spin / Second Chance.
+  // [onReward] runs only when the user actually earns the reward;
+  // [onUnavailable] otherwise (skipped, failed, or no ad could load).
+  //
+  // If no ad is ready yet this WAITS for one to load (retrying for up
+  // to ~15 seconds) and then shows it, instead of failing the tap
+  // instantly. That instant failure was the "Bomb chap dile kore na"
+  // bug: offline at startup, the first load failed, nothing ever
+  // retried, and tapping Bomb did nothing the player could see.
+  // The caller shows a loading overlay while this waits.
+  Future<void> showRewarded({
     required VoidCallback onReward,
     required VoidCallback onUnavailable,
-  }) {
+  }) async {
+    if (!_initialized) {
+      // Never let a hung init leave the loading overlay up forever.
+      await init().timeout(const Duration(seconds: 5), onTimeout: () {});
+    }
+    final deadline = DateTime.now().add(const Duration(seconds: 15));
+    while (_rewarded == null && DateTime.now().isBefore(deadline)) {
+      final remaining = deadline.difference(DateTime.now());
+      final loaded =
+          await _loadRewarded().timeout(remaining, onTimeout: () => false);
+      if (loaded && _rewarded != null) break;
+      if (!DateTime.now().isBefore(deadline)) break;
+      // A load attempt failed (offline / no fill): brief pause, then
+      // try again right away rather than waiting out the backoff
+      // timer while the player is staring at the loading overlay.
+      _rewardedRetry?.cancel();
+      await Future<void>.delayed(const Duration(milliseconds: 900));
+    }
     final ad = _rewarded;
     if (ad == null) {
-      _loadRewarded();
+      _loadRewarded(); // keep trying in the background for next time
       onUnavailable();
       return;
     }
     _rewarded = null;
     var earned = false;
+    var settled = false;
+    var showed = false;
+    Timer? showWatchdog;
+    void finish() {
+      if (settled) return;
+      settled = true;
+      showWatchdog?.cancel();
+      _loadRewarded(); // preload the next one
+      // Apply the reward only once the ad is closed and the player is
+      // back in the game, so Bomb/Second Chance take effect visibly
+      // instead of behind the ad.
+      if (earned) {
+        onReward();
+      } else {
+        onUnavailable();
+      }
+    }
+
     ad.fullScreenContentCallback = FullScreenContentCallback(
+      onAdShowedFullScreenContent: (_) {
+        showed = true;
+        showWatchdog?.cancel();
+        Backend.instance.log('ad_rewarded');
+      },
       onAdDismissedFullScreenContent: (ad) {
         ad.dispose();
-        _loadRewarded();
-        // Apply the reward only once the ad is closed and the player is
-        // back in the game, so power-ups/Second Chance take effect
-        // visibly instead of behind the ad.
-        if (earned) {
-          onReward();
-        } else {
-          onUnavailable();
-        }
+        finish();
       },
       onAdFailedToShowFullScreenContent: (ad, _) {
         ad.dispose();
-        _loadRewarded();
-        onUnavailable();
+        finish();
       },
     );
-    Backend.instance.log('ad_rewarded');
-    ad.show(onUserEarnedReward: (_, __) => earned = true);
+    // If show() silently never presents (no showed/dismissed/failed
+    // callback), settle as unavailable instead of leaving the
+    // loading overlay and _adBusy stuck forever.
+    showWatchdog = Timer(const Duration(seconds: 10), () {
+      if (!showed) finish();
+    });
+    try {
+      ad.show(onUserEarnedReward: (_, __) => earned = true);
+    } catch (_) {
+      finish();
+    }
   }
 }
 
