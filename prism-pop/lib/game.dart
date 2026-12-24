@@ -92,10 +92,85 @@ bool pieceFitsOnBoard(List<List<int?>> board, Piece piece) {
   return false;
 }
 
-/// True when at least one tray piece fits. When this is false the game
-/// is over — no tray piece can be placed anywhere.
+/// True when at least one tray piece fits.
 bool anyTrayPieceFits(List<List<int?>> board, List<Piece?> tray) =>
     tray.whereType<Piece>().any((p) => pieceFitsOnBoard(board, p));
+
+/// Empty cells left on [board].
+int emptyCellCount(List<List<int?>> board) =>
+    board.expand((row) => row).where((v) => v == null).length;
+
+/// The board must be almost completely full before the game may end.
+/// While at least this many cells are still empty there is still room
+/// to keep playing, so an unlucky tray is swapped for pieces that fit
+/// instead of ending the game early (this was killing runs at level
+/// 5-6 with half the board still empty).
+const int kGameOverEmptyLimit = 12;
+
+/// True only when the game is *really* over: no tray piece fits
+/// anywhere AND the board is almost full, so there is no realistic
+/// chance left to complete and vanish a line. Before that point the
+/// player keeps playing with a fresh, fitting tray.
+bool isTrulyGameOver(List<List<int?>> board, List<Piece?> tray) =>
+    !anyTrayPieceFits(board, tray) &&
+    emptyCellCount(board) < kGameOverEmptyLimit;
+
+/// True when levelling from [oldLevel] to [newLevel] crosses a
+/// multiple of 10 (10, 20, 30, ...): the interstitial ad moment.
+/// Ads show every 10 levels, not at game over.
+bool crossedInterstitialLevel(int oldLevel, int newLevel) =>
+    newLevel ~/ 10 > oldLevel ~/ 10;
+
+/// True when every piece in [tray] can be placed in some order
+/// (simulating line clears along the way), so a freshly dealt tray
+/// can never be a dead end by itself. The search is node-budgeted;
+/// if the budget runs out the tray is accepted rather than rejected.
+bool trayIsPlayable(List<List<int?>> board, List<Piece?> tray) {
+  final pieces = tray.whereType<Piece>().toList();
+  var budget = 4000;
+
+  bool search(List<List<int?>> b, List<Piece> remaining) {
+    if (remaining.isEmpty) return true;
+    if (--budget < 0) return true; // out of budget: accept
+    for (var i = 0; i < remaining.length; i++) {
+      final piece = remaining[i];
+      for (var r = 0; r < b.length; r++) {
+        for (var c = 0; c < b.length; c++) {
+          if (!canPlaceOnBoard(b, piece, r, c)) continue;
+          final next = b.map((row) => List<int?>.from(row)).toList();
+          for (final cell in piece.cells) {
+            next[r + cell.y][c + cell.x] = piece.color;
+          }
+          // Vanish completed rows/cols, exactly like the real game.
+          final fullRows = [
+            for (var rr = 0; rr < next.length; rr++)
+              if (next[rr].every((v) => v != null)) rr,
+          ];
+          final fullCols = [
+            for (var cc = 0; cc < next.length; cc++)
+              if (next.every((row) => row[cc] != null)) cc,
+          ];
+          for (final rr in fullRows) {
+            for (var cc = 0; cc < next.length; cc++) {
+              next[rr][cc] = null;
+            }
+          }
+          for (final cc in fullCols) {
+            for (var rr = 0; rr < next.length; rr++) {
+              next[rr][cc] = null;
+            }
+          }
+          final rest = [...remaining]..removeAt(i);
+          if (search(next, rest)) return true;
+          if (budget < 0) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  return search(board, pieces);
+}
 
 class GamePage extends StatefulWidget {
   const GamePage({super.key});
@@ -214,18 +289,28 @@ class _GamePageState extends State<GamePage>
   // Progressive difficulty: each level, small easy pieces get rarer and
   // big awkward pieces (long bars, 2x3 / 3x2 blocks, 3x3 square) get
   // more common. Weights are per shape in kShapes order, by level tier.
+  // The ramp is spread over 10 levels (it used to max out at level 6,
+  // which ended most runs at level 5-6); level 10+ is the hardest.
   static const List<List<int>> _shapeWeightsByLevel = [
     // L1: gentle - mostly 1-4 cells, no 3x3
     [4, 6, 6, 6, 6, 6, 4, 4, 4, 2, 2, 1, 1, 3, 3, 0],
     // L2
-    [3, 5, 5, 5, 5, 6, 5, 5, 5, 3, 3, 2, 2, 4, 4, 1],
+    [4, 6, 6, 6, 6, 6, 4, 4, 4, 2, 2, 1, 1, 3, 3, 1],
     // L3
-    [2, 4, 4, 5, 5, 5, 6, 6, 5, 4, 4, 3, 3, 4, 4, 2],
+    [3, 5, 5, 5, 5, 6, 5, 5, 5, 3, 3, 2, 2, 4, 4, 1],
     // L4
-    [1, 3, 3, 4, 4, 4, 6, 6, 6, 5, 5, 5, 5, 5, 5, 3],
+    [3, 5, 5, 5, 5, 6, 5, 5, 5, 3, 3, 2, 2, 4, 4, 2],
     // L5
+    [2, 4, 4, 5, 5, 5, 6, 6, 5, 4, 4, 3, 3, 4, 4, 2],
+    // L6
+    [2, 4, 4, 5, 5, 5, 6, 6, 5, 4, 4, 3, 3, 4, 4, 3],
+    // L7
+    [1, 3, 3, 4, 4, 4, 6, 6, 6, 5, 5, 5, 5, 5, 5, 3],
+    // L8
+    [1, 3, 3, 4, 4, 4, 6, 6, 6, 5, 5, 5, 5, 5, 5, 4],
+    // L9
     [1, 2, 2, 3, 3, 4, 6, 6, 6, 6, 6, 6, 6, 5, 5, 4],
-    // L6+: hardest - big pieces dominate, singles almost gone
+    // L10+: hardest - big pieces dominate, singles almost gone
     [1, 1, 1, 2, 2, 3, 6, 6, 6, 7, 7, 7, 7, 5, 5, 5],
   ];
 
@@ -241,23 +326,38 @@ class _GamePageState extends State<GamePage>
     return Piece(kShapes[index], _rng.nextInt(kColors.length));
   }
 
-  // New tray of 3. Harder levels deal bigger pieces, but at least one
-  // piece always fits somewhere if any shape can, so a fresh tray never
-  // ends the game unfairly.
+  // New tray of 3. Harder levels deal bigger pieces, but the tray is
+  // only dealt when all three pieces can actually be placed in some
+  // order (line clears simulated), so a fresh tray is never a dead
+  // end by itself — the board only fills up through the player's own
+  // placements.
   List<Piece?> _newTray() {
-    final tray = <Piece?>[_randomPiece(), _randomPiece(), _randomPiece()];
-    if (!tray.whereType<Piece>().any(_pieceFitsAnywhere)) {
-      final fitting = kShapes
-          .map((s) => Piece(s, _rng.nextInt(kColors.length)))
-          .where(_pieceFitsAnywhere)
-          .toList();
-      if (fitting.isNotEmpty) {
-        // Prefer the largest fitting shape, keeping the pressure on.
-        fitting.sort((a, b) => b.cells.length.compareTo(a.cells.length));
-        tray[2] = fitting.first;
-      }
+    for (var attempt = 0; attempt < 40; attempt++) {
+      final tray = <Piece?>[_randomPiece(), _randomPiece(), _randomPiece()];
+      if (trayIsPlayable(_board, tray)) return tray;
     }
-    return tray;
+    return _fittingTray();
+  }
+
+  // Tray where every piece fits somewhere right now, preferring the
+  // larger fitting shapes so the pressure stays on. Used when random
+  // trays keep failing the playability check, and as the rescue tray
+  // when no current piece fits but the board is not full yet.
+  List<Piece?> _fittingTray() {
+    final fitting = kShapes
+        .map((s) => Piece(s, _rng.nextInt(kColors.length)))
+        .where(_pieceFitsAnywhere)
+        .toList()
+      ..sort((a, b) => b.cells.length.compareTo(a.cells.length));
+    if (fitting.isEmpty) {
+      return [_randomPiece(), _randomPiece(), _randomPiece()];
+    }
+    // Pick from the larger half of the fitting shapes, with variety.
+    final pool = fitting.take(max(3, (fitting.length / 2).ceil())).toList();
+    return List.generate(3, (_) {
+      final shape = pool[_rng.nextInt(pool.length)];
+      return Piece(shape.cells, _rng.nextInt(kColors.length));
+    });
   }
 
   void _newGame() {
@@ -412,17 +512,38 @@ class _GamePageState extends State<GamePage>
       _playSfx('levelup');
       Backend.instance.log('level_up', {'level': _level, 'score': _score});
     }
+    // Interstitial ad every 10 levels (reaching level 10, 20, 30...),
+    // then continue the same game. No interstitial at game over.
+    if (crossedInterstitialLevel(oldLevel, _level) &&
+        _screen == Screen.game &&
+        !_ending) {
+      Ads.instance.showInterstitial(() {
+        if (mounted) _checkGameOver();
+      });
+      return;
+    }
     _checkGameOver();
   }
 
-  // Game over as soon as no tray piece fits anywhere on the board.
-  // Remaining power-ups do not delay it (they are for use before the
-  // dead end); the end screen's Second Chance is the rescue. Delaying
-  // for power-ups left the player stuck on a board where nothing could
-  // be placed.
+  // Game over ONLY when it is truly over: no tray piece fits anywhere
+  // AND the board is almost completely full, so no line can vanish
+  // any more. If pieces stop fitting while plenty of cells are still
+  // empty, the tray is swapped for pieces that fit and play goes on —
+  // the game never ends early at level 5-6 with room left on the
+  // board. It ends after many wrong placements have filled the board.
   void _checkGameOver() {
     if (_screen != Screen.game || _ending) return;
     if (anyTrayPieceFits(_board, _tray)) return;
+    if (!isTrulyGameOver(_board, _tray)) {
+      setState(() {
+        _tray = _fittingTray();
+        _trayGen++;
+        _selected = null;
+      });
+      _playSfx('click');
+      _toast('New pieces — keep going!');
+      return;
+    }
     _gameOver();
   }
 
@@ -437,9 +558,10 @@ class _GamePageState extends State<GamePage>
       'score': _score, 'level': _level, 'lines': _lines,
       'moves': _moves, 'seconds': seconds,
     });
-    Ads.instance.showInterstitial(() {
-      if (mounted) setState(() => _screen = Screen.end);
-    });
+    // Straight to the end screen: interstitials now show every 10
+    // levels during play, not at game over. Second Chance (rewarded)
+    // is still offered on the end screen.
+    if (mounted) setState(() => _screen = Screen.end);
   }
 
   // Every power-up use requires watching one rewarded ad. There are no

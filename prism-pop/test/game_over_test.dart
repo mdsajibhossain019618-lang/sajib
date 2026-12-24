@@ -1,4 +1,6 @@
-// Game-over rule: when no tray piece fits anywhere, the game ends.
+// Game-over rule: the game ends only when no tray piece fits anywhere
+// AND the board is almost completely full. While room remains, the
+// tray is swapped instead of ending the game early.
 import 'dart:math';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -58,5 +60,57 @@ void main() {
   test('empty tray slots are ignored', () {
     final board = boardWith([]);
     expect(anyTrayPieceFits(board, [null, null, null]), isFalse);
+  });
+
+  test('no piece fits but board half empty: NOT game over', () {
+    // Checkerboard holes: domino/3x3 cannot fit, but 32 cells are
+    // empty, so the tray must be swapped, not game over.
+    final board = boardWith([
+      for (var r = 0; r < 8; r++)
+        for (var c = 0; c < 8; c++)
+          if ((r + c) % 2 == 0) Point(c, r),
+    ]);
+    expect(emptyCellCount(board), 32);
+    expect(isTrulyGameOver(board, [domino, square3, domino]), isFalse);
+  });
+
+  test('no piece fits and board almost full: truly game over', () {
+    // Only 8 isolated holes left (one per row, never adjacent).
+    final board = boardWith([
+      for (var r = 0; r < 8; r++)
+        for (var c = 0; c < 8; c++)
+          if (c != (r * 3) % 8) Point(c, r),
+    ]);
+    expect(emptyCellCount(board), 8);
+    expect(anyTrayPieceFits(board, [domino, square3, domino]), isFalse);
+    expect(isTrulyGameOver(board, [domino, square3, domino]), isTrue);
+    // But if a piece does fit, it is never game over.
+    expect(isTrulyGameOver(board, [domino, square3, single]), isFalse);
+  });
+
+  test('interstitial only when crossing level 10, 20, 30...', () {
+    expect(crossedInterstitialLevel(1, 2), isFalse);
+    expect(crossedInterstitialLevel(5, 6), isFalse);
+    expect(crossedInterstitialLevel(9, 10), isTrue);
+    expect(crossedInterstitialLevel(10, 11), isFalse);
+    expect(crossedInterstitialLevel(19, 20), isTrue);
+    expect(crossedInterstitialLevel(9, 11), isTrue); // big score jump
+    expect(crossedInterstitialLevel(20, 20), isFalse);
+  });
+
+  test('tray playability simulates placements and line clears', () {
+    final empty = boardWith([]);
+    expect(trayIsPlayable(empty, [square3, square3, square3]), isTrue);
+    // Board full except a 2x2 hole: only the 2x2 piece can go in, and
+    // placing it completes rows/cols, freeing the board for the rest.
+    final board = boardWith([
+      for (var r = 0; r < 8; r++)
+        for (var c = 0; c < 8; c++)
+          if (!(r < 2 && c < 2)) Point(c, r),
+    ]);
+    final square2 = Piece(kShapes[5], 0);
+    expect(trayIsPlayable(board, [square2, domino, single]), isTrue);
+    // Three 3x3 pieces can never start on that board.
+    expect(trayIsPlayable(board, [square3, square3, square3]), isFalse);
   });
 }

@@ -55,7 +55,8 @@ class Ads {
     );
   }
 
-  // Full-screen ad at a natural break (game over). Calls [done] after.
+  // Full-screen ad every 10 levels (reaching level 10, 20, 30...).
+  // Calls [done] after, so play continues in the same game.
   void showInterstitial(VoidCallback done) {
     final ad = _interstitial;
     if (ad == null) {
