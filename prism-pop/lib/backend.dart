@@ -3,6 +3,7 @@
 // "prism_pop_events"). If Firebase is unreachable or Firestore rules deny
 // the write, events are queued on the phone and retried next launch, so
 // no play data is lost and the game never blocks on the network.
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -17,6 +18,11 @@ class Backend {
   static final Backend instance = Backend._();
 
   bool _ready = false;
+  // Circuit breaker: after a failed write (offline), skip the network
+  // for a while and queue locally instead of letting every event hang
+  // on a timeout in the background during play.
+  DateTime? _offlineUntil;
+  bool _flushing = false;
   String _deviceId = 'unknown';
   SharedPreferences? _prefs;
 
@@ -67,18 +73,21 @@ class Backend {
       'deviceId': _deviceId,
       'platform': Platform.operatingSystem,
       'osVersion': Platform.operatingSystemVersion,
-      'appVersion': '1.0.3',
+      'appVersion': '1.0.4',
       'clientTime': DateTime.now().toUtc().toIso8601String(),
       ...extra,
     };
-    if (_ready) {
+    final offline = _offlineUntil != null &&
+        DateTime.now().isBefore(_offlineUntil!);
+    if (_ready && !offline) {
       try {
         await FirebaseFirestore.instance
             .collection('prism_pop_events')
             .add({...event, 'serverTime': FieldValue.serverTimestamp()})
-            .timeout(const Duration(seconds: 8));
+            .timeout(const Duration(seconds: 5));
         return;
       } catch (_) {
+        _offlineUntil = DateTime.now().add(const Duration(seconds: 60));
         // Fall through to the offline queue below.
       }
     }
@@ -87,10 +96,24 @@ class Backend {
     // Keep the queue bounded so a long offline stretch cannot grow forever.
     if (queue.length > 500) queue.removeRange(0, queue.length - 500);
     await _prefs?.setStringList('event_queue', queue);
+    // Try to flush in the background once the breaker window passes;
+    // never awaited by gameplay.
+    if (_ready && !_flushing) {
+      unawaited(Future.delayed(const Duration(seconds: 65), _flushQueue));
+    }
   }
 
   Future<void> _flushQueue() async {
-    if (!_ready) return;
+    if (!_ready || _flushing) return;
+    _flushing = true;
+    try {
+      await _flushQueueInner();
+    } finally {
+      _flushing = false;
+    }
+  }
+
+  Future<void> _flushQueueInner() async {
     final queue = _prefs?.getStringList('event_queue') ?? <String>[];
     if (queue.isEmpty) return;
     final remaining = <String>[];
@@ -100,8 +123,9 @@ class Backend {
         await FirebaseFirestore.instance
             .collection('prism_pop_events')
             .add({...event, 'serverTime': FieldValue.serverTimestamp()})
-            .timeout(const Duration(seconds: 8));
+            .timeout(const Duration(seconds: 5));
       } catch (_) {
+        _offlineUntil = DateTime.now().add(const Duration(seconds: 60));
         remaining.add(item);
       }
     }

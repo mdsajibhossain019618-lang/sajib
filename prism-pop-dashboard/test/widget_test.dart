@@ -67,4 +67,51 @@ void main() {
     expect(stats.last14Days.length, 14);
     expect(stats.last14Days.last.sessions, 1);
   });
+
+  test('clean data: no-install devices and pre-install events dropped', () {
+    final now = DateTime(2026, 12, 25, 12);
+    GameEvent ev(String type, String device, DateTime t) => GameEvent({
+          'type': type,
+          'deviceId': device,
+          'clientTime': t.toUtc().toIso8601String(),
+        });
+    final stats = DashboardStats([
+      ev('game_start', 'ghost-device', now), // no install: dropped
+      ev('game_start', 'real-device', now.subtract(const Duration(hours: 2))),
+      ev('install', 'real-device', now.subtract(const Duration(hours: 1))),
+      ev('game_start', 'real-device', now),
+    ], now: now);
+    expect(stats.totalPlayers, 1);
+    expect(stats.sessions, 1); // pre-install session dropped
+    expect(stats.events.length, 2);
+  });
+
+  test('filterPlayers searches, filters and sorts for thousands', () {
+    PlayerRow row(String id, int score, int sessions, DateTime last) =>
+        PlayerRow(
+          deviceId: id,
+          appVersion: '1.0.4',
+          osVersion: 'Android 15',
+          sessions: sessions,
+          adViews: 0,
+          bestScore: score,
+          bestLevel: 1,
+          playSeconds: 0,
+          firstSeen: last,
+          lastSeen: last,
+          events: const [],
+        );
+    final now = DateTime(2026, 12, 25);
+    final players = [
+      row('aaaa1111', 100, 5, now),
+      row('bbbb2222', 900, 1, now.subtract(const Duration(days: 20))),
+      row('cccc3333', 500, 9, now.subtract(const Duration(days: 2))),
+    ];
+    expect(filterPlayers(players, query: 'bbbb').single.deviceId, 'bbbb2222');
+    expect(filterPlayers(players, activeDays: 7, now: now).length, 2);
+    expect(
+        filterPlayers(players, sort: PlayerSort.bestScore).first.deviceId,
+        'bbbb2222');
+    expect(filterPlayers(players, appVersion: '9.9.9'), isEmpty);
+  });
 }

@@ -2,6 +2,8 @@
 // payment profile is complete and real units are created; swapping to
 // real income is only changing the three unit ids below (and the app id
 // in AndroidManifest.xml). Test ads never earn money and are safe to tap.
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:google_mobile_ads/google_mobile_ads.dart';
 
@@ -130,37 +132,73 @@ class BannerAdBox extends StatefulWidget {
 class _BannerAdBoxState extends State<BannerAdBox> {
   BannerAd? _ad;
   bool _loaded = false;
+  Timer? _retry;
+  int _failures = 0;
 
   @override
   void initState() {
     super.initState();
+    _load();
+  }
+
+  void _load() {
+    _ad?.dispose();
     _ad = BannerAd(
       adUnitId: Ads.bannerUnit,
       size: AdSize.banner,
       request: const AdRequest(),
       listener: BannerAdListener(
         onAdLoaded: (_) {
+          _failures = 0;
           if (mounted) setState(() => _loaded = true);
           Backend.instance.log('ad_banner');
         },
-        onAdFailedToLoad: (ad, _) => ad.dispose(),
+        onAdFailedToLoad: (ad, _) {
+          ad.dispose();
+          if (identical(_ad, ad)) _ad = null;
+          // Offline / no fill: retry quietly with backoff (30s, 60s,
+          // then every 2 min). The game and dragging never wait on it;
+          // the reserved 50px space stays put, so nothing jumps.
+          _failures++;
+          final wait = _failures == 1
+              ? const Duration(seconds: 30)
+              : _failures == 2
+                  ? const Duration(seconds: 60)
+                  : const Duration(minutes: 2);
+          _retry?.cancel();
+          _retry = Timer(wait, () {
+            if (mounted && !_loaded) _load();
+          });
+        },
       ),
     )..load();
   }
 
   @override
   void dispose() {
+    _retry?.cancel();
     _ad?.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    if (!_loaded || _ad == null) return const SizedBox(height: 50);
-    return SizedBox(
-      width: _ad!.size.width.toDouble(),
-      height: _ad!.size.height.toDouble(),
-      child: AdWidget(ad: _ad!),
+    // Fixed reserved height whether the ad has loaded or not, and a
+    // RepaintBoundary so the ad platform-view never repaints (or
+    // blocks) the game while a piece is being dragged.
+    return RepaintBoundary(
+      child: SizedBox(
+        height: 50,
+        child: _loaded && _ad != null
+            ? Center(
+                child: SizedBox(
+                  width: _ad!.size.width.toDouble(),
+                  height: _ad!.size.height.toDouble(),
+                  child: AdWidget(ad: _ad!),
+                ),
+              )
+            : const SizedBox.shrink(),
+      ),
     );
   }
 }
