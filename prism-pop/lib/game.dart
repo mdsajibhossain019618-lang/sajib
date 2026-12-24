@@ -46,7 +46,56 @@ final List<List<Point<int>>> kShapes = [
   [const Point(0, 0), const Point(1, 0), const Point(2, 0), const Point(0, 1), const Point(1, 1), const Point(2, 1), const Point(0, 2), const Point(1, 2), const Point(2, 2)],
 ];
 
-enum Screen { home, game, end }
+enum Screen { home, game, end, spin }
+
+/// Spin-wheel segments: points per segment and their pick weights.
+/// Big prizes are rare; every spin still wins something.
+const List<int> kSpinPoints = [10, 50, 20, 100, 10, 200, 50, 500];
+const List<int> kSpinWeights = [30, 15, 25, 10, 30, 5, 15, 2];
+
+int pickSpinIndex(Random rng) {
+  var roll = rng.nextInt(kSpinWeights.fold(0, (a, b) => a + b));
+  for (var i = 0; i < kSpinWeights.length; i++) {
+    roll -= kSpinWeights[i];
+    if (roll < 0) return i;
+  }
+  return kSpinWeights.length - 1;
+}
+
+/// Final wheel rotation (in turns) so segment [index] stops under the
+/// top pointer, after at least [fullTurns] extra revolutions.
+double spinTargetTurns(double currentTurns, int index, {int fullTurns = 5}) {
+  final fraction = (index + 0.5) / kSpinPoints.length;
+  var target = currentTurns.floor() + fullTurns + (1 - fraction) % 1;
+  if (target < currentTurns + fullTurns - 1) target += 1;
+  return target;
+}
+
+/// True when [piece] can be placed with its origin at ([row], [col]).
+bool canPlaceOnBoard(List<List<int?>> board, Piece piece, int row, int col) {
+  final n = board.length;
+  for (final c in piece.cells) {
+    final r = row + c.y, cc = col + c.x;
+    if (r < 0 || r >= n || cc < 0 || cc >= n) return false;
+    if (board[r][cc] != null) return false;
+  }
+  return true;
+}
+
+/// True when [piece] fits in at least one position on [board].
+bool pieceFitsOnBoard(List<List<int?>> board, Piece piece) {
+  for (var r = 0; r < board.length; r++) {
+    for (var c = 0; c < board.length; c++) {
+      if (canPlaceOnBoard(board, piece, r, c)) return true;
+    }
+  }
+  return false;
+}
+
+/// True when at least one tray piece fits. When this is false the game
+/// is over — no tray piece can be placed anywhere.
+bool anyTrayPieceFits(List<List<int?>> board, List<Piece?> tray) =>
+    tray.whereType<Piece>().any((p) => pieceFitsOnBoard(board, p));
 
 class GamePage extends StatefulWidget {
   const GamePage({super.key});
@@ -54,7 +103,8 @@ class GamePage extends StatefulWidget {
   State<GamePage> createState() => _GamePageState();
 }
 
-class _GamePageState extends State<GamePage> {
+class _GamePageState extends State<GamePage>
+    with SingleTickerProviderStateMixin {
   static const int n = 8;
   final Random _rng = Random();
   final GlobalKey _boardKey = GlobalKey();
@@ -68,13 +118,28 @@ class _GamePageState extends State<GamePage> {
   int? _hoverCol;
   bool _bombMode = false;
   int _score = 0, _best = 0, _combo = 1, _lines = 0, _moves = 0;
-  int _bombs = 1, _shuffles = 1, _undos = 1;
+  bool _adBusy = false; // a rewarded ad is loading/showing for a power-up
+  int _points = 0; // spin-wheel points balance (persistent)
+  Screen _spinReturn = Screen.home;
+  double _wheelTurns = 0;
+  bool _spinning = false;
+  int? _pendingWin; // points to award when the wheel stops
+  String? _spinMessage;
   bool _secondChanceUsed = false;
+  bool _ending = false; // game-over already triggered; don't fire twice
   DateTime? _gameStart;
   Map<String, Object?>? _snapshot;
   bool _musicOn = true, _soundOn = true;
+  // Background music and sound effects are fully separate: separate
+  // players, separate toggles, music quieter so SFX stay audible.
   final AudioPlayer _music = AudioPlayer();
-  final AudioPlayer _sfx = AudioPlayer();
+  final List<AudioPlayer> _sfxPool =
+      List.generate(4, (_) => AudioPlayer());
+  int _sfxNext = 0;
+  late final AnimationController _bgAnim;
+  int _trayGen = 0; // bumped on refill so tray pieces re-drag cleanly
+  bool _clearing = false; // line-clear glow animation running
+  final Set<int> _clearingCells = {};
 
   int get _level => _score ~/ 400 + 1;
   double get _levelProgress => (_score % 400) / 400;
@@ -82,14 +147,20 @@ class _GamePageState extends State<GamePage> {
   @override
   void initState() {
     super.initState();
+    _bgAnim = AnimationController(
+        vsync: this, duration: const Duration(seconds: 7))
+      ..repeat(reverse: true);
     _loadPrefs();
     _startMusic();
   }
 
   @override
   void dispose() {
+    _bgAnim.dispose();
     _music.dispose();
-    _sfx.dispose();
+    for (final p in _sfxPool) {
+      p.dispose();
+    }
     super.dispose();
   }
 
@@ -98,6 +169,7 @@ class _GamePageState extends State<GamePage> {
     if (!mounted) return;
     setState(() {
       _best = prefs.getInt('best') ?? 0;
+      _points = prefs.getInt('points') ?? 0;
       _musicOn = prefs.getBool('music') ?? true;
       _soundOn = prefs.getBool('sound') ?? true;
     });
@@ -107,6 +179,7 @@ class _GamePageState extends State<GamePage> {
   Future<void> _savePrefs() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setInt('best', _best);
+    await prefs.setInt('points', _points);
     await prefs.setBool('music', _musicOn);
     await prefs.setBool('sound', _soundOn);
   }
@@ -115,7 +188,7 @@ class _GamePageState extends State<GamePage> {
     try {
       await _music.setAsset('assets/audio/music.wav');
       await _music.setLoopMode(LoopMode.one);
-      await _music.setVolume(0.55);
+      await _music.setVolume(0.30);
       if (_musicOn) await _music.play();
     } catch (_) {}
   }
@@ -123,9 +196,19 @@ class _GamePageState extends State<GamePage> {
   Future<void> _playSfx(String name) async {
     if (!_soundOn) return;
     try {
-      await _sfx.setAsset('assets/audio/$name.wav');
-      await _sfx.play();
+      // Round-robin pool: placement and vanish sounds can overlap
+      // instead of cutting each other off. Full volume, above music.
+      final player = _sfxPool[_sfxNext++ % _sfxPool.length];
+      await player.setVolume(1.0);
+      await player.setAsset('assets/audio/$name.wav');
+      await player.play();
     } catch (_) {}
+  }
+
+  void _toggleSound() {
+    setState(() => _soundOn = !_soundOn);
+    _savePrefs();
+    _playSfx('click');
   }
 
   // Progressive difficulty: each level, small easy pieces get rarer and
@@ -182,10 +265,14 @@ class _GamePageState extends State<GamePage> {
       _board = List.generate(n, (_) => List.filled(n, null));
       _score = 0; _combo = 1; _lines = 0; _moves = 0;
       _tray = _newTray(); // level 1 pieces for a fresh game
+      _trayGen++;
+      _clearing = false;
+      _clearingCells.clear();
       _selected = null;
       _bombMode = false;
-      _bombs = 1; _shuffles = 1; _undos = 1;
+      _adBusy = false;
       _secondChanceUsed = false;
+      _ending = false;
       _snapshot = null;
       _screen = Screen.game;
       _gameStart = DateTime.now();
@@ -194,14 +281,8 @@ class _GamePageState extends State<GamePage> {
     Backend.instance.log('game_start');
   }
 
-  bool _canPlace(Piece piece, int row, int col) {
-    for (final c in piece.cells) {
-      final r = row + c.y, cc = col + c.x;
-      if (r < 0 || r >= n || cc < 0 || cc >= n) return false;
-      if (_board[r][cc] != null) return false;
-    }
-    return true;
-  }
+  bool _canPlace(Piece piece, int row, int col) =>
+      canPlaceOnBoard(_board, piece, row, col);
 
   // Snap a dragged piece to the nearest valid cell near the drop point.
   // Forgiving by one cell in every direction, so a piece can be placed
@@ -226,14 +307,7 @@ class _GamePageState extends State<GamePage> {
     );
   }
 
-  bool _pieceFitsAnywhere(Piece piece) {
-    for (var r = 0; r < n; r++) {
-      for (var c = 0; c < n; c++) {
-        if (_canPlace(piece, r, c)) return true;
-      }
-    }
-    return false;
-  }
+  bool _pieceFitsAnywhere(Piece piece) => pieceFitsOnBoard(_board, piece);
 
   void _saveSnapshot() {
     _snapshot = {
@@ -243,7 +317,27 @@ class _GamePageState extends State<GamePage> {
     };
   }
 
+  // Rows/cols that would be completed if [piece] were placed at
+  // ([row], [col]) — used for the gold glow highlight while dragging.
+  ({Set<int> rows, Set<int> cols}) _wouldClear(Piece piece, int row, int col) {
+    final sim = _board.map((r) => List<int?>.from(r)).toList();
+    for (final c in piece.cells) {
+      sim[row + c.y][col + c.x] = piece.color;
+    }
+    final rows = <int>{}, cols = <int>{};
+    for (var r = 0; r < n; r++) {
+      if (sim[r].every((v) => v != null)) rows.add(r);
+    }
+    for (var c = 0; c < n; c++) {
+      if (List.generate(n, (r) => sim[r][c]).every((v) => v != null)) {
+        cols.add(c);
+      }
+    }
+    return (rows: rows, cols: cols);
+  }
+
   void _place(int trayIndex, int row, int col) {
+    if (_clearing) return;
     final piece = _tray[trayIndex];
     if (piece == null || !_canPlace(piece, row, col)) {
       _playSfx('click');
@@ -251,6 +345,7 @@ class _GamePageState extends State<GamePage> {
     }
     _saveSnapshot();
     final oldLevel = _level;
+    late final ({Set<int> rows, Set<int> cols}) full;
     setState(() {
       for (final c in piece.cells) {
         _board[row + c.y][col + c.x] = piece.color;
@@ -260,36 +355,58 @@ class _GamePageState extends State<GamePage> {
       _dragIndex = null; _hoverRow = null; _hoverCol = null;
       _moves++;
       _score += piece.cells.length * 10;
-      final fullRows = <int>[], fullCols = <int>[];
-      for (var r = 0; r < n; r++) {
-        if (_board[r].every((v) => v != null)) fullRows.add(r);
+      full = _wouldClear(piece, row, col);
+      if (full.rows.isNotEmpty || full.cols.isNotEmpty) {
+        // Glow the completed lines first, then they vanish.
+        _clearing = true;
+        _clearingCells
+          ..clear()
+          ..addAll([
+            for (final r in full.rows)
+              for (var c = 0; c < n; c++) r * n + c,
+            for (final c in full.cols)
+              for (var r = 0; r < n; r++) r * n + c,
+          ]);
       }
-      for (var c = 0; c < n; c++) {
-        if (List.generate(n, (r) => _board[r][c]).every((v) => v != null)) {
-          fullCols.add(c);
+    });
+    _playSfx('place'); // placement sound, always audible
+    if (!_clearing) {
+      setState(() {
+        _combo = 1;
+        if (_tray.every((p) => p == null)) {
+          _tray = _newTray();
+          _trayGen++;
         }
-      }
-      final cleared = fullRows.length + fullCols.length;
-      if (cleared > 0) {
-        for (final r in fullRows) {
-          for (var c = 0; c < n; c++) { _board[r][c] = null; }
+        if (_score > _best) _best = _score;
+      });
+      _afterMove(oldLevel);
+      return;
+    }
+    // Let the glow show, then vanish with the clear sound.
+    Future.delayed(const Duration(milliseconds: 420), () {
+      if (!mounted) return;
+      final cleared = full.rows.length + full.cols.length;
+      setState(() {
+        for (final idx in _clearingCells) {
+          _board[idx ~/ n][idx % n] = null;
         }
-        for (final c in fullCols) {
-          for (var r = 0; r < n; r++) { _board[r][c] = null; }
-        }
+        _clearingCells.clear();
+        _clearing = false;
         _lines += cleared;
         _score += cleared * 100 * _combo;
         _combo++;
-        _playSfx('clear');
-      } else {
-        _combo = 1;
-        _playSfx('place');
-      }
-      if (_tray.every((p) => p == null)) {
-        _tray = _newTray();
-      }
-      if (_score > _best) _best = _score;
+        if (_tray.every((p) => p == null)) {
+          _tray = _newTray();
+          _trayGen++;
+        }
+        if (_score > _best) _best = _score;
+      });
+      _playSfx('clear'); // vanish sound
+      _afterMove(oldLevel);
     });
+  }
+
+  void _afterMove(int oldLevel) {
     _savePrefs();
     if (_level > oldLevel) {
       _playSfx('levelup');
@@ -298,16 +415,20 @@ class _GamePageState extends State<GamePage> {
     _checkGameOver();
   }
 
+  // Game over as soon as no tray piece fits anywhere on the board.
+  // Remaining power-ups do not delay it (they are for use before the
+  // dead end); the end screen's Second Chance is the rescue. Delaying
+  // for power-ups left the player stuck on a board where nothing could
+  // be placed.
   void _checkGameOver() {
-    if (_tray.whereType<Piece>().any(_pieceFitsAnywhere)) return;
-    if (_bombs > 0 || _shuffles > 0 || _undos > 0) {
-      _toast('No moves! Use a power-up');
-      return;
-    }
+    if (_screen != Screen.game || _ending) return;
+    if (anyTrayPieceFits(_board, _tray)) return;
     _gameOver();
   }
 
   void _gameOver() {
+    if (_ending) return;
+    _ending = true;
     _playSfx('gameover');
     final seconds = _gameStart == null
         ? 0
@@ -321,8 +442,38 @@ class _GamePageState extends State<GamePage> {
     });
   }
 
+  // Every power-up use requires watching one rewarded ad. There are no
+  // free counts: [apply] runs only after the reward is earned and the
+  // ad closes; if no ad is ready or it is skipped, nothing is applied.
+  void _powerUpWithAd(String name, VoidCallback apply) {
+    if (_adBusy || _clearing || _screen != Screen.game) return;
+    _adBusy = true;
+    Ads.instance.showRewarded(
+      onReward: () {
+        _adBusy = false;
+        if (mounted) apply();
+      },
+      onUnavailable: () {
+        _adBusy = false;
+        if (mounted) _toast('Ad not ready yet — $name not used');
+      },
+    );
+  }
+
+  void _tapBomb() {
+    if (_bombMode) {
+      // Already paid for with an ad; tapping again just cancels aiming.
+      setState(() => _bombMode = false);
+      return;
+    }
+    _powerUpWithAd('Bomb', () {
+      setState(() { _bombMode = true; _selected = null; });
+      _toast('Tap the board to blast 3x3');
+    });
+  }
+
   void _useBomb(int row, int col) {
-    if (_bombs <= 0) return;
+    if (!_bombMode) return; // bomb mode is only entered after the ad
     _saveSnapshot();
     setState(() {
       for (var r = row - 1; r <= row + 1; r++) {
@@ -330,35 +481,90 @@ class _GamePageState extends State<GamePage> {
           if (r >= 0 && r < n && c >= 0 && c < n) _board[r][c] = null;
         }
       }
-      _bombs--; _bombMode = false; _score += 30;
+      _bombMode = false; _score += 30;
     });
     _playSfx('bomb');
     _checkGameOver();
   }
 
   void _useShuffle() {
-    if (_shuffles <= 0) { _toast('No shuffles left'); return; }
-    setState(() {
-      _tray = _newTray();
-      _selected = null; _shuffles--;
+    _powerUpWithAd('Shuffle', () {
+      setState(() {
+        _tray = _newTray();
+        _trayGen++;
+        _selected = null;
+      });
+      _playSfx('click');
+      _checkGameOver();
     });
-    _playSfx('click');
-    _checkGameOver();
   }
 
   void _useUndo() {
-    final s = _snapshot;
-    if (_undos <= 0 || s == null) { _toast('Nothing to undo'); return; }
+    if (_clearing) return;
+    if (_snapshot == null) { _toast('Nothing to undo'); return; }
+    _powerUpWithAd('Undo', () {
+      final s = _snapshot;
+      if (s == null) return;
+      setState(() {
+        _board = (s['board'] as List).cast<List<int?>>();
+        _tray = (s['tray'] as List).cast<Piece?>();
+        _score = s['score'] as int;
+        _combo = s['combo'] as int;
+        _lines = s['lines'] as int;
+        _moves = s['moves'] as int;
+        _selected = null; _snapshot = null;
+      });
+      _playSfx('click');
+      _checkGameOver();
+    });
+  }
+
+  void _openSpin() {
     setState(() {
-      _board = (s['board'] as List).cast<List<int?>>();
-      _tray = (s['tray'] as List).cast<Piece?>();
-      _score = s['score'] as int;
-      _combo = s['combo'] as int;
-      _lines = s['lines'] as int;
-      _moves = s['moves'] as int;
-      _selected = null; _undos--; _snapshot = null;
+      _spinReturn = _screen;
+      _spinMessage = null;
+      _screen = Screen.spin;
     });
     _playSfx('click');
+  }
+
+  // One spin = one rewarded ad. The wheel spins only after the reward
+  // is earned; points are added when the wheel stops.
+  void _spinWithAd() {
+    if (_adBusy || _spinning) return;
+    _adBusy = true;
+    Ads.instance.showRewarded(
+      onReward: () {
+        _adBusy = false;
+        if (!mounted) return;
+        final index = pickSpinIndex(_rng);
+        setState(() {
+          _spinning = true;
+          _pendingWin = kSpinPoints[index];
+          _spinMessage = null;
+          _wheelTurns = spinTargetTurns(_wheelTurns, index);
+        });
+        _playSfx('click');
+      },
+      onUnavailable: () {
+        _adBusy = false;
+        if (mounted) _toast('Ad not ready yet — try again in a moment');
+      },
+    );
+  }
+
+  void _onWheelStopped() {
+    if (!_spinning || _pendingWin == null) return;
+    final win = _pendingWin!;
+    setState(() {
+      _spinning = false;
+      _pendingWin = null;
+      _points += win;
+      _spinMessage = 'You won $win points!';
+    });
+    _savePrefs();
+    _playSfx('levelup');
+    Backend.instance.log('spin_win', {'points': win, 'balance': _points});
   }
 
   void _secondChance() {
@@ -370,11 +576,14 @@ class _GamePageState extends State<GamePage> {
             for (var c = 0; c < n; c++) { _board[r][c] = null; }
           }
           _secondChanceUsed = true;
-          _bombs++; _shuffles++;
+          _ending = false;
           _screen = Screen.game;
         });
         _playSfx('levelup');
         _toast('Second chance! Keep popping');
+        // If even the cleared rows leave no fitting piece, end again
+        // (Second Chance is spent, so this cannot loop).
+        _checkGameOver();
       },
       onUnavailable: () {
         if (mounted) _toast('Ad not ready yet, try again in a moment');
@@ -437,10 +646,25 @@ class _GamePageState extends State<GamePage> {
       child: Container(
         margin: const EdgeInsets.symmetric(horizontal: 3),
         padding: const EdgeInsets.symmetric(vertical: 8),
-        decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(16)),
+        decoration: BoxDecoration(
+          gradient: const LinearGradient(
+            begin: Alignment.topLeft, end: Alignment.bottomRight,
+            colors: [Colors.white, Color(0xFFE7E2FF)],
+          ),
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: Colors.white.withOpacity(0.7)),
+          boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.25), blurRadius: 8, offset: const Offset(0, 3))],
+        ),
         child: Column(children: [
           Text(label, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800, letterSpacing: 1.2, color: Color(0xFF6B6390))),
-          Text(value, style: TextStyle(fontSize: 20, fontWeight: FontWeight.w900, color: valueColor)),
+          AnimatedSwitcher(
+            duration: const Duration(milliseconds: 250),
+            transitionBuilder: (child, anim) =>
+                ScaleTransition(scale: anim, child: child),
+            child: Text(value,
+                key: ValueKey(value),
+                style: TextStyle(fontSize: 20, fontWeight: FontWeight.w900, color: valueColor)),
+          ),
         ]),
       ),
     );
@@ -468,17 +692,39 @@ class _GamePageState extends State<GamePage> {
   Widget _homeScreen() {
     return Column(children: [
       const Spacer(),
-      Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-        for (var i = 0; i < 4; i++) _glossyCell(kColors[i], 34),
-      ]),
-      const SizedBox(height: 10),
-      const Text('PRISM POP!', style: TextStyle(fontSize: 44, fontWeight: FontWeight.w900, color: Colors.white, letterSpacing: 1)),
+      // Premium logo mark: glossy 2x2 prism blocks with a star.
+      AnimatedBuilder(
+        animation: _bgAnim,
+        builder: (context, child) => Transform.translate(
+          offset: Offset(0, -6 * _bgAnim.value),
+          child: child,
+        ),
+        child: Stack(alignment: Alignment.center, children: [
+          Column(mainAxisSize: MainAxisSize.min, children: [
+            Row(mainAxisSize: MainAxisSize.min, children: [
+              _glossyCell(kColors[0], 40), _glossyCell(kColors[1], 40),
+            ]),
+            Row(mainAxisSize: MainAxisSize.min, children: [
+              _glossyCell(kColors[4], 40), _glossyCell(kColors[3], 40),
+            ]),
+          ]),
+          const Icon(Icons.star, size: 34, color: Colors.white),
+        ]),
+      ),
+      const SizedBox(height: 12),
+      ShaderMask(
+        shaderCallback: (bounds) => const LinearGradient(
+          colors: [Color(0xFFFF5C5C), Color(0xFFFFAA28), Color(0xFFFFDC3C), Color(0xFF46D26E), Color(0xFF32AAFF), Color(0xFFAA64FF)],
+        ).createShader(bounds),
+        child: const Text('PRISM POP!',
+            style: TextStyle(fontSize: 46, fontWeight: FontWeight.w900, color: Colors.white, letterSpacing: 1)),
+      ),
       const Text('Drag blocks - Fill a line - Pop it!', style: TextStyle(color: Colors.white70, fontSize: 15)),
       const SizedBox(height: 18),
       Container(
         padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
         decoration: BoxDecoration(color: Colors.white.withOpacity(0.14), borderRadius: BorderRadius.circular(20)),
-        child: Text('Best Score: $_best', style: const TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.w800)),
+        child: Text('Best Score: $_best   ⭐ $_points pts', style: const TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.w800)),
       ),
       const SizedBox(height: 26),
       ElevatedButton(
@@ -492,15 +738,24 @@ class _GamePageState extends State<GamePage> {
         ),
         child: const Text('PLAY', style: TextStyle(fontSize: 28, fontWeight: FontWeight.w900)),
       ),
+      const SizedBox(height: 14),
+      ElevatedButton.icon(
+        onPressed: _openSpin,
+        icon: const Icon(Icons.casino),
+        label: const Text('Spin & Win Points', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w900)),
+        style: ElevatedButton.styleFrom(
+          backgroundColor: const Color(0xFFFFAA28),
+          foregroundColor: const Color(0xFF241B57),
+          padding: const EdgeInsets.symmetric(horizontal: 36, vertical: 14),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(26)),
+          elevation: 8,
+        ),
+      ),
       const SizedBox(height: 20),
       Row(mainAxisAlignment: MainAxisAlignment.center, children: [
         _toggleButton(_musicOn ? Icons.music_note : Icons.music_off, 'Music', _toggleMusic),
         const SizedBox(width: 12),
-        _toggleButton(_soundOn ? Icons.volume_up : Icons.volume_off, 'Sound', () {
-          setState(() => _soundOn = !_soundOn);
-          _savePrefs();
-          _playSfx('click');
-        }),
+        _toggleButton(_soundOn ? Icons.volume_up : Icons.volume_off, 'Sound', _toggleSound),
       ]),
       const Spacer(),
       const BannerAdBox(),
@@ -521,9 +776,9 @@ class _GamePageState extends State<GamePage> {
     return piece != null && _canPlace(piece, _hoverRow!, _hoverCol!);
   }
 
-  Widget _powerButton(String label, IconData icon, int count, Color color,
+  // Power-up button: each use costs one rewarded ad (AD badge).
+  Widget _powerButton(String label, IconData icon, Color color,
       bool active, VoidCallback onTap) {
-    final enabled = count > 0;
     return Expanded(
       child: GestureDetector(
         onTap: onTap,
@@ -538,17 +793,15 @@ class _GamePageState extends State<GamePage> {
               colors: active
                   ? [Color.lerp(color, Colors.white, 0.25)!, color]
                   : [
-                      Colors.white.withOpacity(enabled ? 0.20 : 0.08),
-                      Colors.white.withOpacity(enabled ? 0.08 : 0.04),
+                      Colors.white.withOpacity(0.20),
+                      Colors.white.withOpacity(0.08),
                     ],
             ),
             border: Border.all(
-              color: active ? Colors.white : color.withOpacity(enabled ? 0.75 : 0.25),
+              color: active ? Colors.white : color.withOpacity(0.75),
               width: active ? 2.2 : 1.4,
             ),
-            boxShadow: enabled
-                ? [BoxShadow(color: color.withOpacity(active ? 0.65 : 0.35), blurRadius: 12, offset: const Offset(0, 4))]
-                : const [],
+            boxShadow: [BoxShadow(color: color.withOpacity(active ? 0.65 : 0.35), blurRadius: 12, offset: const Offset(0, 4))],
           ),
           child: Column(mainAxisSize: MainAxisSize.min, children: [
             Stack(clipBehavior: Clip.none, children: [
@@ -573,20 +826,23 @@ class _GamePageState extends State<GamePage> {
                 child: Container(
                   padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
                   decoration: BoxDecoration(
-                    color: enabled ? const Color(0xFFFFDC3C) : Colors.white38,
+                    color: const Color(0xFFFFDC3C),
                     borderRadius: BorderRadius.circular(10),
                     border: Border.all(color: const Color(0xFF241B57), width: 1.2),
                   ),
-                  child: Text('x$count',
-                      style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w900, color: Color(0xFF241B57))),
+                  child: const Row(mainAxisSize: MainAxisSize.min, children: [
+                    Icon(Icons.play_arrow, size: 10, color: Color(0xFF241B57)),
+                    Text('AD',
+                        style: TextStyle(fontSize: 10, fontWeight: FontWeight.w900, color: Color(0xFF241B57))),
+                  ]),
                 ),
               ),
             ]),
             const SizedBox(height: 5),
             Text(label,
-                style: TextStyle(
+                style: const TextStyle(
                   fontSize: 13, fontWeight: FontWeight.w900, letterSpacing: 0.4,
-                  color: Colors.white.withOpacity(enabled ? 1 : 0.45),
+                  color: Colors.white,
                 )),
           ]),
         ),
@@ -666,14 +922,29 @@ class _GamePageState extends State<GamePage> {
                     child: const Icon(Icons.check, size: 24, color: Color(0xFF46D26E)),
                   )
                 : Draggable<int>(
+                    // Fresh key per tray generation: a refilled piece is a
+                    // brand-new draggable, so it can always be dragged
+                    // again (no stale drag state from the previous piece).
+                    key: ValueKey('tray-$i-$_trayGen'),
                     data: i,
+                    onDragStarted: () => setState(() {
+                      _dragIndex = i;
+                      _selected = i;
+                      _bombMode = false;
+                    }),
+                    onDraggableCanceled: (_, __) => setState(() {
+                      _dragIndex = null; _hoverRow = null; _hoverCol = null;
+                    }),
                     // Centre the full-size piece under the finger so the
                     // ghost preview lines up with where it will land.
                     dragAnchorStrategy: (draggable, context, position) =>
                         Offset(piece.width * cell / 2, piece.height * cell / 2),
                     feedback: Material(
                       color: Colors.transparent,
-                      child: _pieceWidget(piece, cell),
+                      child: Transform.scale(
+                        scale: 1.06,
+                        child: _pieceWidget(piece, cell),
+                      ),
                     ),
                     childWhenDragging: Opacity(
                         opacity: 0.30, child: _pieceWidget(piece, trayCell)),
@@ -696,8 +967,10 @@ class _GamePageState extends State<GamePage> {
         child: Row(children: [
           const Text('PRISM POP!', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w900, color: Colors.white)),
           const Spacer(),
+          IconButton(onPressed: _openSpin, icon: const Icon(Icons.casino, color: Color(0xFFFFDC3C))),
           IconButton(onPressed: () => setState(() => _screen = Screen.home), icon: const Icon(Icons.home, color: Colors.white)),
           IconButton(onPressed: _toggleMusic, icon: Icon(_musicOn ? Icons.music_note : Icons.music_off, color: Colors.white)),
+          IconButton(onPressed: _toggleSound, icon: Icon(_soundOn ? Icons.volume_up : Icons.volume_off, color: Colors.white)),
           IconButton(onPressed: _newGame, icon: const Icon(Icons.refresh, color: Colors.white)),
         ]),
       ),
@@ -762,6 +1035,14 @@ class _GamePageState extends State<GamePage> {
               _place(details.data, snapped.y, snapped.x);
             },
             builder: (context, candidate, rejected) {
+              // Gold glow on lines this placement would complete.
+              final hoverPiece =
+                  _dragIndex == null ? null : _tray[_dragIndex!];
+              final glow = (hoverPiece != null &&
+                      _hoverRow != null &&
+                      _ghostValid())
+                  ? _wouldClear(hoverPiece, _hoverRow!, _hoverCol!)
+                  : (rows: <int>{}, cols: <int>{});
               return SizedBox(
                 key: _boardKey, width: boardSize, height: boardSize,
                 child: GridView.builder(
@@ -786,6 +1067,42 @@ class _GamePageState extends State<GamePage> {
                                 decoration: BoxDecoration(color: const Color(0xFF453A85), borderRadius: BorderRadius.circular(8)),
                               )
                             : _glossyCell(kColors[value], cell - 3),
+                        if (glow.rows.contains(r) || glow.cols.contains(c))
+                          AnimatedContainer(
+                            duration: const Duration(milliseconds: 150),
+                            margin: const EdgeInsets.all(1.5),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFFFDC3C).withOpacity(0.45),
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(
+                                  color: const Color(0xFFFFDC3C), width: 2),
+                              boxShadow: [
+                                BoxShadow(
+                                  color: const Color(0xFFFFDC3C)
+                                      .withOpacity(0.8),
+                                  blurRadius: 10,
+                                ),
+                              ],
+                            ),
+                          ),
+                        if (_clearingCells.contains(index))
+                          AnimatedContainer(
+                            duration: const Duration(milliseconds: 200),
+                            margin: const EdgeInsets.all(1.5),
+                            decoration: BoxDecoration(
+                              color: Colors.white.withOpacity(0.75),
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(color: Colors.white, width: 2.5),
+                              boxShadow: [
+                                BoxShadow(
+                                  color: const Color(0xFFFFDC3C)
+                                      .withOpacity(0.95),
+                                  blurRadius: 16,
+                                  spreadRadius: 2,
+                                ),
+                              ],
+                            ),
+                          ),
                         if (_isGhostCell(r, c))
                           Container(
                             margin: const EdgeInsets.all(1.5),
@@ -818,21 +1135,94 @@ class _GamePageState extends State<GamePage> {
       Padding(
         padding: const EdgeInsets.symmetric(horizontal: 8),
         child: Row(children: [
-          _powerButton('Bomb', Icons.bolt, _bombs, const Color(0xFFFF5C5C), _bombMode, () {
-            if (_bombs > 0) {
-              setState(() { _bombMode = !_bombMode; _selected = null; });
-              _toast('Tap the board to blast 3x3');
-            } else {
-              _toast('No bombs left');
-            }
-          }),
-          _powerButton('Shuffle', Icons.shuffle, _shuffles, const Color(0xFF32AAFF), false, _useShuffle),
-          _powerButton('Undo', Icons.undo, _undos, const Color(0xFFAA64FF), false, _useUndo),
+          _powerButton('Bomb', Icons.bolt, const Color(0xFFFF5C5C), _bombMode, _tapBomb),
+          _powerButton('Shuffle', Icons.shuffle, const Color(0xFF32AAFF), false, _useShuffle),
+          _powerButton('Undo', Icons.undo, const Color(0xFFAA64FF), false, _useUndo),
         ]),
       ),
       const Spacer(),
       const BannerAdBox(),
       const SizedBox(height: 6),
+    ]);
+  }
+
+  Widget _spinScreen() {
+    final size = min(MediaQuery.of(context).size.width - 64, 320.0);
+    return Column(children: [
+      Padding(
+        padding: const EdgeInsets.fromLTRB(10, 8, 10, 0),
+        child: Row(children: [
+          IconButton(
+            onPressed: _spinning
+                ? null
+                : () => setState(() => _screen = _spinReturn),
+            icon: const Icon(Icons.arrow_back, color: Colors.white),
+          ),
+          const Text('SPIN & WIN', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w900, color: Colors.white)),
+          const Spacer(),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+            decoration: BoxDecoration(color: const Color(0xFFFFDC3C), borderRadius: BorderRadius.circular(18)),
+            child: Text('⭐ $_points pts', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w900, color: Color(0xFF241B57))),
+          ),
+        ]),
+      ),
+      const Spacer(),
+      Stack(alignment: Alignment.topCenter, clipBehavior: Clip.none, children: [
+        AnimatedRotation(
+          turns: _wheelTurns,
+          duration: const Duration(seconds: 4),
+          curve: Curves.easeOutCubic,
+          onEnd: _onWheelStopped,
+          child: Container(
+            width: size, height: size,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              border: Border.all(color: Colors.white, width: 6),
+              boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.45), blurRadius: 24, offset: const Offset(0, 10))],
+            ),
+            child: CustomPaint(painter: _WheelPainter()),
+          ),
+        ),
+        const Positioned(
+          top: -14,
+          child: Icon(Icons.arrow_drop_down, size: 52, color: Color(0xFFFFDC3C)),
+        ),
+        Positioned(
+          top: size / 2 - 30,
+          child: Container(
+            width: 60, height: 60,
+            decoration: const BoxDecoration(color: Colors.white, shape: BoxShape.circle),
+            child: const Icon(Icons.star, size: 34, color: Color(0xFFFFAA28)),
+          ),
+        ),
+      ]),
+      const SizedBox(height: 26),
+      SizedBox(
+        height: 30,
+        child: Text(
+          _spinning ? 'Spinning…' : (_spinMessage ?? 'Watch an ad, spin, win points!'),
+          style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w900, color: Colors.white),
+        ),
+      ),
+      const SizedBox(height: 12),
+      ElevatedButton.icon(
+        onPressed: (_spinning || _adBusy) ? null : _spinWithAd,
+        icon: const Icon(Icons.play_circle_fill),
+        label: Text(_spinning ? 'Spinning…' : 'Watch Ad & Spin',
+            style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w900)),
+        style: ElevatedButton.styleFrom(
+          backgroundColor: const Color(0xFFFF5CA8),
+          foregroundColor: Colors.white,
+          disabledBackgroundColor: Colors.white24,
+          padding: const EdgeInsets.symmetric(horizontal: 40, vertical: 16),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(28)),
+          elevation: 8,
+        ),
+      ),
+      const Spacer(),
+      const BannerAdBox(),
+      const SizedBox(height: 8),
     ]);
   }
 
@@ -891,7 +1281,11 @@ class _GamePageState extends State<GamePage> {
         child: const Text('Play Again', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w900)),
       ),
       const SizedBox(height: 12),
-      _toggleButton(Icons.home, 'Home', () => setState(() => _screen = Screen.home)),
+      Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+        _toggleButton(Icons.casino, 'Spin & Win', _openSpin),
+        const SizedBox(width: 12),
+        _toggleButton(Icons.home, 'Home', () => setState(() => _screen = Screen.home)),
+      ]),
       const Spacer(),
       const BannerAdBox(),
       const SizedBox(height: 8),
@@ -903,21 +1297,126 @@ class _GamePageState extends State<GamePage> {
     final width = MediaQuery.of(context).size.width;
     final boardSize = min(width - 36, 420.0);
     return Scaffold(
-      body: Container(
-        decoration: const BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topCenter, end: Alignment.bottomCenter,
-            colors: [Color(0xFF3B2E7A), Color(0xFF241B57), Color(0xFF171038)],
+      body: Stack(children: [
+        // Premium animated backdrop: deep gradient + drifting glow orbs
+        // and floating glossy blocks behind every screen.
+        Container(
+          decoration: const BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topLeft, end: Alignment.bottomRight,
+              colors: [Color(0xFF4A2E8A), Color(0xFF241B57), Color(0xFF120B33)],
+            ),
           ),
         ),
-        child: SafeArea(
-          child: switch (_screen) {
-            Screen.home => _homeScreen(),
-            Screen.game => _gameScreen(boardSize),
-            Screen.end => _endScreen(),
+        AnimatedBuilder(
+          animation: _bgAnim,
+          builder: (context, _) {
+            final t = _bgAnim.value;
+            final w = MediaQuery.of(context).size.width;
+            final h = MediaQuery.of(context).size.height;
+            Widget orb(double x, double y, double size, Color color) =>
+                Positioned(
+                  left: x * w, top: y * h,
+                  child: Container(
+                    width: size, height: size,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      gradient: RadialGradient(colors: [
+                        color.withOpacity(0.35), Colors.transparent,
+                      ]),
+                    ),
+                  ),
+                );
+            Widget block(double x, double y, double size, int color, double phase) =>
+                Positioned(
+                  left: x * w,
+                  top: y * h + 14 * sin((t + phase) * 2 * pi),
+                  child: Transform.rotate(
+                    angle: 0.25 * sin((t + phase) * 2 * pi),
+                    child: Opacity(
+                        opacity: 0.35, child: _glossyCell(kColors[color], size)),
+                  ),
+                );
+            return Stack(children: [
+              orb(-0.25 + 0.08 * t, -0.08, 340, const Color(0xFFAA64FF)),
+              orb(0.65 - 0.06 * t, 0.55, 380, const Color(0xFF32AAFF)),
+              orb(0.15, 0.78 - 0.05 * t, 300, const Color(0xFFFF5CA8)),
+              block(0.06, 0.10, 30, 0, 0.0),
+              block(0.86, 0.16, 24, 2, 0.3),
+              block(0.78, 0.72, 34, 3, 0.55),
+              block(0.10, 0.82, 22, 4, 0.8),
+              block(0.90, 0.45, 18, 5, 0.15),
+              block(0.03, 0.48, 18, 6, 0.65),
+            ]);
           },
         ),
-      ),
+        SafeArea(
+          child: AnimatedSwitcher(
+            duration: const Duration(milliseconds: 350),
+            switchInCurve: Curves.easeOutCubic,
+            transitionBuilder: (child, anim) => FadeTransition(
+              opacity: anim,
+              child: ScaleTransition(
+                scale: Tween(begin: 0.97, end: 1.0).animate(anim),
+                child: child,
+              ),
+            ),
+            child: KeyedSubtree(
+              key: ValueKey(_screen),
+              child: switch (_screen) {
+                Screen.home => _homeScreen(),
+                Screen.game => _gameScreen(boardSize),
+                Screen.end => _endScreen(),
+                Screen.spin => _spinScreen(),
+              },
+            ),
+          ),
+        ),
+      ]),
     );
   }
+}
+
+/// Paints the 8 coloured spin-wheel segments with their point labels.
+/// Segment 0 starts at the top and segments go clockwise, matching
+/// [spinTargetTurns].
+class _WheelPainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = Offset(size.width / 2, size.height / 2);
+    final radius = size.width / 2;
+    final seg = 2 * pi / kSpinPoints.length;
+    final rect = Rect.fromCircle(center: center, radius: radius);
+    for (var i = 0; i < kSpinPoints.length; i++) {
+      final start = -pi / 2 + i * seg;
+      canvas.drawArc(rect, start, seg, true,
+          Paint()..color = kColors[i % kColors.length]);
+      canvas.drawArc(
+          rect,
+          start,
+          seg,
+          true,
+          Paint()
+            ..color = Colors.white
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 2.5);
+      // Point label, rotated to point out from the centre.
+      canvas.save();
+      canvas.translate(center.dx, center.dy);
+      canvas.rotate(start + seg / 2);
+      final tp = TextPainter(
+        text: TextSpan(
+          text: '${kSpinPoints[i]}',
+          style: const TextStyle(
+              fontSize: 22, fontWeight: FontWeight.w900, color: Colors.white),
+        ),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      tp.paint(canvas, Offset(radius * 0.62 - tp.width / 2, -tp.height / 2));
+      canvas.restore();
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }

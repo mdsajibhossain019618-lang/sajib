@@ -67,7 +67,7 @@ class Backend {
       'deviceId': _deviceId,
       'platform': Platform.operatingSystem,
       'osVersion': Platform.operatingSystemVersion,
-      'appVersion': '1.0.1',
+      'appVersion': '1.0.2',
       'clientTime': DateTime.now().toUtc().toIso8601String(),
       ...extra,
     };

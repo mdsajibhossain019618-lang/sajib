@@ -98,7 +98,14 @@ class Ads {
       onAdDismissedFullScreenContent: (ad) {
         ad.dispose();
         _loadRewarded();
-        if (!earned) onUnavailable();
+        // Apply the reward only once the ad is closed and the player is
+        // back in the game, so power-ups/Second Chance take effect
+        // visibly instead of behind the ad.
+        if (earned) {
+          onReward();
+        } else {
+          onUnavailable();
+        }
       },
       onAdFailedToShowFullScreenContent: (ad, _) {
         ad.dispose();
@@ -107,10 +114,7 @@ class Ads {
       },
     );
     Backend.instance.log('ad_rewarded');
-    ad.show(onUserEarnedReward: (_, __) {
-      earned = true;
-      onReward();
-    });
+    ad.show(onUserEarnedReward: (_, __) => earned = true);
   }
 }
 
