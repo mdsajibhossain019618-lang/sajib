@@ -12,8 +12,10 @@ Colorful block puzzle game (Flutter, Android).
 - Firebase backend: events (install, app_open, game_start, game_end,
   level_up, ad views) go to Firestore collection `prism_pop_events` in the
   existing Firebase project for the owner dashboard. Offline events queue
-  on the phone and retry. `assets/firebase_config.json` is not in GitHub;
-  add it locally from the Firebase console (register Android app
-  com.sajib.prism_pop) before building.
+  on the phone and retry. Android app com.sajib.prism_pop is registered in
+  that project. `android/app/google-services.json` and
+  `assets/firebase_config.json` are not in GitHub; download google-services.json
+  from the Firebase console and recreate firebase_config.json from it locally
+  before building.
 
 Build: flutter build apk --release --target-platform android-arm64

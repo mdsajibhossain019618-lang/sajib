@@ -63,6 +63,9 @@ class _GamePageState extends State<GamePage> {
   List<List<int?>> _board = List.generate(n, (_) => List.filled(n, null));
   List<Piece?> _tray = [null, null, null];
   int? _selected;
+  int? _dragIndex;
+  int? _hoverRow;
+  int? _hoverCol;
   bool _bombMode = false;
   int _score = 0, _best = 0, _combo = 1, _lines = 0, _moves = 0;
   int _bombs = 1, _shuffles = 1, _undos = 1;
@@ -125,16 +128,62 @@ class _GamePageState extends State<GamePage> {
     } catch (_) {}
   }
 
-  Piece _randomPiece() =>
-      Piece(kShapes[_rng.nextInt(kShapes.length)], _rng.nextInt(kColors.length));
+  // Progressive difficulty: each level, small easy pieces get rarer and
+  // big awkward pieces (long bars, 2x3 / 3x2 blocks, 3x3 square) get
+  // more common. Weights are per shape in kShapes order, by level tier.
+  static const List<List<int>> _shapeWeightsByLevel = [
+    // L1: gentle - mostly 1-4 cells, no 3x3
+    [4, 6, 6, 6, 6, 6, 4, 4, 4, 2, 2, 1, 1, 3, 3, 0],
+    // L2
+    [3, 5, 5, 5, 5, 6, 5, 5, 5, 3, 3, 2, 2, 4, 4, 1],
+    // L3
+    [2, 4, 4, 5, 5, 5, 6, 6, 5, 4, 4, 3, 3, 4, 4, 2],
+    // L4
+    [1, 3, 3, 4, 4, 4, 6, 6, 6, 5, 5, 5, 5, 5, 5, 3],
+    // L5
+    [1, 2, 2, 3, 3, 4, 6, 6, 6, 6, 6, 6, 6, 5, 5, 4],
+    // L6+: hardest - big pieces dominate, singles almost gone
+    [1, 1, 1, 2, 2, 3, 6, 6, 6, 7, 7, 7, 7, 5, 5, 5],
+  ];
+
+  Piece _randomPiece() {
+    final tier = min(_level - 1, _shapeWeightsByLevel.length - 1);
+    final weights = _shapeWeightsByLevel[tier];
+    var roll = _rng.nextInt(weights.fold(0, (a, b) => a + b));
+    var index = 0;
+    while (roll >= weights[index]) {
+      roll -= weights[index];
+      index++;
+    }
+    return Piece(kShapes[index], _rng.nextInt(kColors.length));
+  }
+
+  // New tray of 3. Harder levels deal bigger pieces, but at least one
+  // piece always fits somewhere if any shape can, so a fresh tray never
+  // ends the game unfairly.
+  List<Piece?> _newTray() {
+    final tray = <Piece?>[_randomPiece(), _randomPiece(), _randomPiece()];
+    if (!tray.whereType<Piece>().any(_pieceFitsAnywhere)) {
+      final fitting = kShapes
+          .map((s) => Piece(s, _rng.nextInt(kColors.length)))
+          .where(_pieceFitsAnywhere)
+          .toList();
+      if (fitting.isNotEmpty) {
+        // Prefer the largest fitting shape, keeping the pressure on.
+        fitting.sort((a, b) => b.cells.length.compareTo(a.cells.length));
+        tray[2] = fitting.first;
+      }
+    }
+    return tray;
+  }
 
   void _newGame() {
     setState(() {
       _board = List.generate(n, (_) => List.filled(n, null));
-      _tray = [_randomPiece(), _randomPiece(), _randomPiece()];
+      _score = 0; _combo = 1; _lines = 0; _moves = 0;
+      _tray = _newTray(); // level 1 pieces for a fresh game
       _selected = null;
       _bombMode = false;
-      _score = 0; _combo = 1; _lines = 0; _moves = 0;
       _bombs = 1; _shuffles = 1; _undos = 1;
       _secondChanceUsed = false;
       _snapshot = null;
@@ -152,6 +201,29 @@ class _GamePageState extends State<GamePage> {
       if (_board[r][cc] != null) return false;
     }
     return true;
+  }
+
+  // Snap a dragged piece to the nearest valid cell near the drop point.
+  // Forgiving by one cell in every direction, so a piece can be placed
+  // flush side-by-side against blocks already on the board even when the
+  // finger lands a few pixels over the neighbouring occupied cell.
+  Point<int> _snap(Piece piece, Offset local, double cell) {
+    final rawCol = local.dx / cell, rawRow = local.dy / cell;
+    Point<int>? best;
+    var bestDist = double.infinity;
+    for (var r = rawRow.floor() - 1; r <= rawRow.floor() + 1; r++) {
+      for (var c = rawCol.floor() - 1; c <= rawCol.floor() + 1; c++) {
+        if (!_canPlace(piece, r, c)) continue;
+        final d = (r - rawRow) * (r - rawRow) + (c - rawCol) * (c - rawCol);
+        if (d < bestDist) { bestDist = d; best = Point(c, r); }
+      }
+    }
+    if (best != null) return best;
+    // No valid spot nearby: clamp into the board so the red ghost shows.
+    return Point(
+      rawCol.round().clamp(0, n - piece.width),
+      rawRow.round().clamp(0, n - piece.height),
+    );
   }
 
   bool _pieceFitsAnywhere(Piece piece) {
@@ -185,6 +257,7 @@ class _GamePageState extends State<GamePage> {
       }
       _tray[trayIndex] = null;
       _selected = null;
+      _dragIndex = null; _hoverRow = null; _hoverCol = null;
       _moves++;
       _score += piece.cells.length * 10;
       final fullRows = <int>[], fullCols = <int>[];
@@ -213,7 +286,7 @@ class _GamePageState extends State<GamePage> {
         _playSfx('place');
       }
       if (_tray.every((p) => p == null)) {
-        _tray = [_randomPiece(), _randomPiece(), _randomPiece()];
+        _tray = _newTray();
       }
       if (_score > _best) _best = _score;
     });
@@ -266,7 +339,7 @@ class _GamePageState extends State<GamePage> {
   void _useShuffle() {
     if (_shuffles <= 0) { _toast('No shuffles left'); return; }
     setState(() {
-      _tray = [_randomPiece(), _randomPiece(), _randomPiece()];
+      _tray = _newTray();
       _selected = null; _shuffles--;
     });
     _playSfx('click');
@@ -435,16 +508,183 @@ class _GamePageState extends State<GamePage> {
     ]);
   }
 
-  Widget _powerButton(String label, bool active, VoidCallback onTap) {
-    return ElevatedButton(
-      onPressed: onTap,
-      style: ElevatedButton.styleFrom(
-        backgroundColor: active ? const Color(0xFFFFAA28) : Colors.white,
-        foregroundColor: const Color(0xFF241B57),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+  bool _isGhostCell(int r, int c) {
+    if (_dragIndex == null || _hoverRow == null || _hoverCol == null) return false;
+    final piece = _tray[_dragIndex!];
+    if (piece == null) return false;
+    return piece.cells.any((cell) => _hoverRow! + cell.y == r && _hoverCol! + cell.x == c);
+  }
+
+  bool _ghostValid() {
+    if (_dragIndex == null || _hoverRow == null || _hoverCol == null) return false;
+    final piece = _tray[_dragIndex!];
+    return piece != null && _canPlace(piece, _hoverRow!, _hoverCol!);
+  }
+
+  Widget _powerButton(String label, IconData icon, int count, Color color,
+      bool active, VoidCallback onTap) {
+    final enabled = count > 0;
+    return Expanded(
+      child: GestureDetector(
+        onTap: onTap,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 180),
+          margin: const EdgeInsets.symmetric(horizontal: 4),
+          padding: const EdgeInsets.symmetric(vertical: 9),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(18),
+            gradient: LinearGradient(
+              begin: Alignment.topLeft, end: Alignment.bottomRight,
+              colors: active
+                  ? [Color.lerp(color, Colors.white, 0.25)!, color]
+                  : [
+                      Colors.white.withOpacity(enabled ? 0.20 : 0.08),
+                      Colors.white.withOpacity(enabled ? 0.08 : 0.04),
+                    ],
+            ),
+            border: Border.all(
+              color: active ? Colors.white : color.withOpacity(enabled ? 0.75 : 0.25),
+              width: active ? 2.2 : 1.4,
+            ),
+            boxShadow: enabled
+                ? [BoxShadow(color: color.withOpacity(active ? 0.65 : 0.35), blurRadius: 12, offset: const Offset(0, 4))]
+                : const [],
+          ),
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            Stack(clipBehavior: Clip.none, children: [
+              Container(
+                padding: const EdgeInsets.all(7),
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  gradient: LinearGradient(
+                    begin: Alignment.topLeft, end: Alignment.bottomRight,
+                    colors: [
+                      Color.lerp(color, Colors.white, 0.45)!,
+                      color,
+                      Color.lerp(color, Colors.black, 0.2)!,
+                    ],
+                  ),
+                  boxShadow: [BoxShadow(color: color.withOpacity(0.6), blurRadius: 8, offset: const Offset(0, 3))],
+                ),
+                child: Icon(icon, size: 19, color: Colors.white),
+              ),
+              Positioned(
+                right: -9, top: -6,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+                  decoration: BoxDecoration(
+                    color: enabled ? const Color(0xFFFFDC3C) : Colors.white38,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: const Color(0xFF241B57), width: 1.2),
+                  ),
+                  child: Text('x$count',
+                      style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w900, color: Color(0xFF241B57))),
+                ),
+              ),
+            ]),
+            const SizedBox(height: 5),
+            Text(label,
+                style: TextStyle(
+                  fontSize: 13, fontWeight: FontWeight.w900, letterSpacing: 0.4,
+                  color: Colors.white.withOpacity(enabled ? 1 : 0.45),
+                )),
+          ]),
+        ),
       ),
-      child: Text(label, style: const TextStyle(fontWeight: FontWeight.w800)),
+    );
+  }
+
+  Widget _trayBox(int i, double boardSize, double cell) {
+    final piece = _tray[i];
+    final selected = _selected == i;
+    final accent = piece == null ? const Color(0xFF46D26E) : kColors[piece.color];
+    final boxW = boardSize / 3 - 12;
+    // Fit every shape inside its box, including 4-wide and 3x3 pieces.
+    final trayCell = piece == null
+        ? cell * 0.62
+        : min(cell * 0.62, min((boxW - 14) / piece.width, 74 / piece.height));
+    return GestureDetector(
+      onTap: () {
+        if (piece != null) {
+          setState(() {
+            _selected = selected ? null : i;
+            _bombMode = false;
+          });
+          _playSfx('click');
+        }
+      },
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 180),
+        height: 96,
+        margin: const EdgeInsets.symmetric(horizontal: 4),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(20),
+          gradient: LinearGradient(
+            begin: Alignment.topLeft, end: Alignment.bottomRight,
+            colors: selected
+                ? [const Color(0xFFFFF6D8), const Color(0xFFFFE3A3)]
+                : [
+                    Colors.white.withOpacity(0.22),
+                    Colors.white.withOpacity(0.07),
+                  ],
+          ),
+          border: Border.all(
+            color: selected ? const Color(0xFFFFAA28) : accent.withOpacity(0.55),
+            width: selected ? 3 : 1.5,
+          ),
+          boxShadow: [
+            BoxShadow(
+              color: accent.withOpacity(selected ? 0.55 : 0.25),
+              blurRadius: selected ? 16 : 9,
+              offset: const Offset(0, 5),
+            ),
+          ],
+        ),
+        child: Stack(children: [
+          // Soft inner glow in the piece colour.
+          Positioned.fill(
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(20),
+                gradient: RadialGradient(
+                  center: const Alignment(0, -0.4),
+                  radius: 1.1,
+                  colors: [accent.withOpacity(0.20), Colors.transparent],
+                ),
+              ),
+            ),
+          ),
+          Center(
+            child: piece == null
+                ? Container(
+                    padding: const EdgeInsets.all(9),
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: const Color(0xFF46D26E).withOpacity(0.18),
+                      border: Border.all(color: const Color(0xFF46D26E), width: 2),
+                    ),
+                    child: const Icon(Icons.check, size: 24, color: Color(0xFF46D26E)),
+                  )
+                : Draggable<int>(
+                    data: i,
+                    // Centre the full-size piece under the finger so the
+                    // ghost preview lines up with where it will land.
+                    dragAnchorStrategy: (draggable, context, position) =>
+                        Offset(piece.width * cell / 2, piece.height * cell / 2),
+                    feedback: Material(
+                      color: Colors.transparent,
+                      child: _pieceWidget(piece, cell),
+                    ),
+                    childWhenDragging: Opacity(
+                        opacity: 0.30, child: _pieceWidget(piece, trayCell)),
+                    onDragEnd: (_) => setState(() {
+                      _dragIndex = null; _hoverRow = null; _hoverCol = null;
+                    }),
+                    child: _pieceWidget(piece, trayCell),
+                  ),
+          ),
+        ]),
+      ),
     );
   }
 
@@ -495,11 +735,31 @@ class _GamePageState extends State<GamePage> {
         child: Container(
           decoration: BoxDecoration(color: const Color(0xFF342A6E), borderRadius: BorderRadius.circular(18)),
           child: DragTarget<int>(
+            onMove: (details) {
+              final targetBox = _boardKey.currentContext?.findRenderObject() as RenderBox?;
+              final piece = _tray[details.data];
+              if (targetBox == null || piece == null) return;
+              final snapped = _snap(piece, targetBox.globalToLocal(details.offset), cell);
+              if (_dragIndex != details.data || _hoverRow != snapped.y || _hoverCol != snapped.x) {
+                setState(() {
+                  _dragIndex = details.data;
+                  _hoverRow = snapped.y;
+                  _hoverCol = snapped.x;
+                });
+              }
+            },
+            onLeave: (_) => setState(() {
+              _dragIndex = null; _hoverRow = null; _hoverCol = null;
+            }),
             onAcceptWithDetails: (details) {
               final targetBox = _boardKey.currentContext?.findRenderObject() as RenderBox?;
-              if (targetBox == null) return;
-              final p = targetBox.globalToLocal(details.offset);
-              _place(details.data, (p.dy / cell).floor(), (p.dx / cell).floor());
+              final piece = _tray[details.data];
+              setState(() {
+                _dragIndex = null; _hoverRow = null; _hoverCol = null;
+              });
+              if (targetBox == null || piece == null) return;
+              final snapped = _snap(piece, targetBox.globalToLocal(details.offset), cell);
+              _place(details.data, snapped.y, snapped.x);
             },
             builder: (context, candidate, rejected) {
               return SizedBox(
@@ -519,12 +779,26 @@ class _GamePageState extends State<GamePage> {
                           _place(_selected!, r, c);
                         }
                       },
-                      child: value == null
-                          ? Container(
-                              margin: const EdgeInsets.all(1.5),
-                              decoration: BoxDecoration(color: const Color(0xFF453A85), borderRadius: BorderRadius.circular(8)),
-                            )
-                          : _glossyCell(kColors[value], cell - 3),
+                      child: Stack(children: [
+                        value == null
+                            ? Container(
+                                margin: const EdgeInsets.all(1.5),
+                                decoration: BoxDecoration(color: const Color(0xFF453A85), borderRadius: BorderRadius.circular(8)),
+                              )
+                            : _glossyCell(kColors[value], cell - 3),
+                        if (_isGhostCell(r, c))
+                          Container(
+                            margin: const EdgeInsets.all(1.5),
+                            decoration: BoxDecoration(
+                              color: (_ghostValid()
+                                      ? const Color(0xFF46D26E)
+                                      : const Color(0xFFFF5C5C))
+                                  .withOpacity(0.55),
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(color: Colors.white, width: 2),
+                            ),
+                          ),
+                      ]),
                     );
                   },
                 ),
@@ -534,56 +808,28 @@ class _GamePageState extends State<GamePage> {
         ),
       ),
       const SizedBox(height: 10),
-      Row(
-        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-        children: [
-          for (var i = 0; i < 3; i++)
-            GestureDetector(
-              onTap: () {
-                if (_tray[i] != null) {
-                  setState(() {
-                    _selected = _selected == i ? null : i;
-                    _bombMode = false;
-                  });
-                  _playSfx('click');
-                }
-              },
-              child: Container(
-                width: boardSize / 3 - 14, height: 92,
-                decoration: BoxDecoration(
-                  color: _selected == i ? const Color(0xFFFFF3C4) : Colors.white.withOpacity(0.92),
-                  borderRadius: BorderRadius.circular(18),
-                  border: _selected == i ? Border.all(color: const Color(0xFFFFAA28), width: 3) : null,
-                ),
-                child: Center(
-                  child: _tray[i] == null
-                      ? const Icon(Icons.check_circle, size: 30, color: Color(0xFF46D26E))
-                      : Draggable<int>(
-                          data: i,
-                          feedback: Material(color: Colors.transparent, child: _pieceWidget(_tray[i]!, cell)),
-                          childWhenDragging: Opacity(opacity: 0.35, child: _pieceWidget(_tray[i]!, cell * 0.62)),
-                          child: _pieceWidget(_tray[i]!, cell * 0.62),
-                        ),
-                ),
-              ),
-            ),
-        ],
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        child: Row(children: [
+          for (var i = 0; i < 3; i++) Expanded(child: _trayBox(i, boardSize, cell)),
+        ]),
       ),
       const SizedBox(height: 10),
-      Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-        _powerButton('Bomb x$_bombs', _bombMode, () {
-          if (_bombs > 0) {
-            setState(() { _bombMode = !_bombMode; _selected = null; });
-            _toast('Tap the board to blast 3x3');
-          } else {
-            _toast('No bombs left');
-          }
-        }),
-        const SizedBox(width: 8),
-        _powerButton('Shuffle x$_shuffles', false, _useShuffle),
-        const SizedBox(width: 8),
-        _powerButton('Undo x$_undos', false, _useUndo),
-      ]),
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        child: Row(children: [
+          _powerButton('Bomb', Icons.bolt, _bombs, const Color(0xFFFF5C5C), _bombMode, () {
+            if (_bombs > 0) {
+              setState(() { _bombMode = !_bombMode; _selected = null; });
+              _toast('Tap the board to blast 3x3');
+            } else {
+              _toast('No bombs left');
+            }
+          }),
+          _powerButton('Shuffle', Icons.shuffle, _shuffles, const Color(0xFF32AAFF), false, _useShuffle),
+          _powerButton('Undo', Icons.undo, _undos, const Color(0xFFAA64FF), false, _useUndo),
+        ]),
+      ),
       const Spacer(),
       const BannerAdBox(),
       const SizedBox(height: 6),
