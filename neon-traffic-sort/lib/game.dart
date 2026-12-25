@@ -89,6 +89,11 @@ class _GamePageState extends State<GamePage>
       vsync: this, duration: const Duration(milliseconds: 2600));
   late final AnimationController _shakeAnim = AnimationController(
       vsync: this, duration: const Duration(milliseconds: 380));
+  late final AnimationController _ambientAnim = AnimationController(
+      vsync: this, duration: const Duration(seconds: 7))
+    ..repeat();
+  final List<({int id, Color color})> _bursts = [];
+  int _burstSeq = 0;
 
   @override
   void initState() {
@@ -141,6 +146,7 @@ class _GamePageState extends State<GamePage>
     _pulseAnim.dispose();
     _confettiAnim.dispose();
     _shakeAnim.dispose();
+    _ambientAnim.dispose();
     _music.dispose();
     for (final p in _sfxPool) {
       p.dispose();
@@ -304,6 +310,7 @@ class _GamePageState extends State<GamePage>
     _playSfx('arrive');
     setState(() {
       _flying.remove(car);
+      _bursts.add((id: _burstSeq++, color: _carColors[car.color]));
       if (points > 0) {
         final size = MediaQuery.of(context).size;
         _popups.add((
@@ -488,10 +495,37 @@ class _GamePageState extends State<GamePage>
       body: Stack(
         children: [
           const Positioned.fill(child: _NightCity()),
+          Positioned.fill(
+            child: IgnorePointer(
+              child: AnimatedBuilder(
+                animation: _ambientAnim,
+                builder: (_, __) => CustomPaint(
+                    painter: _AmbientPainter(_ambientAnim.value)),
+              ),
+            ),
+          ),
           SafeArea(
             child: Column(
               children: [
-                Expanded(child: _screenBody()),
+                Expanded(
+                  child: AnimatedSwitcher(
+                    duration: const Duration(milliseconds: 420),
+                    switchInCurve: Curves.easeOutCubic,
+                    switchOutCurve: Curves.easeInCubic,
+                    transitionBuilder: (child, anim) => FadeTransition(
+                      opacity: anim,
+                      child: SlideTransition(
+                        position: Tween(
+                                begin: const Offset(0, .045),
+                                end: Offset.zero)
+                            .animate(anim),
+                        child: child,
+                      ),
+                    ),
+                    child: KeyedSubtree(
+                        key: ValueKey(_screen), child: _screenBody()),
+                  ),
+                ),
                 // Banner fixed at the bottom in reserved space: it
                 // never overlaps or blocks taps on the game.
                 const BannerAdBox(),
@@ -614,9 +648,15 @@ class _GamePageState extends State<GamePage>
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
       decoration: BoxDecoration(
-        color: Colors.white.withOpacity(.1),
+        gradient: LinearGradient(colors: [
+          color.withOpacity(.38),
+          const Color(0xFF2A1B63).withOpacity(.92),
+        ]),
         borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: color.withOpacity(.55)),
+        border: Border.all(color: color.withOpacity(.8), width: 1.3),
+        boxShadow: [
+          BoxShadow(color: color.withOpacity(.35), blurRadius: 12)
+        ],
       ),
       child: Row(mainAxisSize: MainAxisSize.min, children: [
         Icon(icon, size: 17, color: color),
@@ -1002,14 +1042,36 @@ class _GamePageState extends State<GamePage>
                   const Spacer(),
                   _chip(Icons.star_rounded, '${game.score}', _amber),
                   const SizedBox(width: 8),
-                  Row(children: [
-                    for (var h = 0; h < 3; h++)
-                      Icon(Icons.favorite,
-                          size: 20,
-                          color: h < game.hearts
-                              ? const Color(0xFFFF3EA5)
-                              : Colors.white24),
-                  ]),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 10, vertical: 7),
+                    decoration: BoxDecoration(
+                      gradient: const LinearGradient(colors: [
+                        Color(0xFF4A1450),
+                        Color(0xFF241B57),
+                      ]),
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(
+                          color: const Color(0xFFFF3EA5).withOpacity(.75),
+                          width: 1.3),
+                      boxShadow: [
+                        BoxShadow(
+                            color: const Color(0xFFFF3EA5).withOpacity(.35),
+                            blurRadius: 12)
+                      ],
+                    ),
+                    child: Row(mainAxisSize: MainAxisSize.min, children: [
+                      for (var h = 0; h < 3; h++)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 1.5),
+                          child: Icon(Icons.favorite,
+                              size: 19,
+                              color: h < game.hearts
+                                  ? const Color(0xFFFF5DA2)
+                                  : Colors.white24),
+                        ),
+                    ]),
+                  ),
                 ],
               ),
             ),
@@ -1068,20 +1130,25 @@ class _GamePageState extends State<GamePage>
                   padding:
                       const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
                   decoration: BoxDecoration(
-                    color: _carColors[next].withOpacity(.18),
+                    gradient: LinearGradient(colors: [
+                      _carColors[next].withOpacity(.55),
+                      const Color(0xFF241B57).withOpacity(.95),
+                      _carColors[next].withOpacity(.4),
+                    ]),
                     borderRadius: BorderRadius.circular(999),
                     border: Border.all(color: _carColors[next], width: 2),
                     boxShadow: [
                       BoxShadow(
-                          color: _carColors[next].withOpacity(.5),
-                          blurRadius: 18),
+                          color: _carColors[next].withOpacity(.65),
+                          blurRadius: 22,
+                          spreadRadius: 1),
                     ],
                   ),
                   child: Text(
                     'NEXT: ${kColorNames[next].toUpperCase()}  ×${game.nextRemaining}'
                     '${game.combo > 1 ? '   COMBO x${game.combo}' : ''}',
                     style: TextStyle(
-                        color: _carColors[next],
+                        color: Colors.white,
                         fontSize: 17,
                         fontWeight: FontWeight.w900,
                         letterSpacing: 1.2),
@@ -1105,6 +1172,24 @@ class _GamePageState extends State<GamePage>
             ),
           ],
         ),
+        // Arrival particle bursts at the garage.
+        for (final burst in _bursts)
+          Positioned(
+            left: MediaQuery.of(context).size.width / 2 - 70,
+            top: 108,
+            width: 140,
+            height: 140,
+            child: TweenAnimationBuilder<double>(
+              key: ValueKey('burst${burst.id}'),
+              tween: Tween(begin: 0, end: 1),
+              duration: const Duration(milliseconds: 750),
+              onEnd: () {
+                if (mounted) setState(() => _bursts.remove(burst));
+              },
+              builder: (_, t, __) => CustomPaint(
+                  painter: _BurstPainter(t, burst.color, burst.id)),
+            ),
+          ),
         // Flying cars to the garage
         for (final car in _flying) _flyingCar(car),
         // Score popups
@@ -1151,29 +1236,65 @@ class _GamePageState extends State<GamePage>
 
   Widget _garage(TrafficGame game, int g) {
     final color = _carColors[game.nextOrder[g]];
+    final dark = Color.lerp(color, Colors.black, .45)!;
     final done = g < game.garageIndex;
     final active = g == game.garageIndex;
     final left = done ? 0 : game.counts[g] - (active ? game.sortedInGarage : 0);
-    return Container(
-      width: 52,
-      margin: const EdgeInsets.symmetric(horizontal: 4),
-      padding: const EdgeInsets.symmetric(vertical: 6),
-      decoration: BoxDecoration(
-        color: color.withOpacity(active ? .3 : .12),
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(
-            color: active ? color : color.withOpacity(.45),
-            width: active ? 2.4 : 1.2),
-        boxShadow: active
-            ? [BoxShadow(color: color.withOpacity(.55), blurRadius: 14)]
-            : null,
+    return AnimatedBuilder(
+      animation: _pulseAnim,
+      builder: (_, child) => Container(
+        width: 58,
+        margin: const EdgeInsets.symmetric(horizontal: 4),
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+            colors: active
+                ? [color, dark]
+                : [dark.withOpacity(.85), const Color(0xFF1B1440)],
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+          ),
+          borderRadius: const BorderRadius.vertical(
+              top: Radius.circular(18), bottom: Radius.circular(10)),
+          border: Border.all(
+              color: active ? Colors.white : color.withOpacity(.6),
+              width: active ? 2.2 : 1.3),
+          boxShadow: active
+              ? [
+                  BoxShadow(
+                      color: color.withOpacity(
+                          .55 + _pulseAnim.value * .4),
+                      blurRadius: 16 + _pulseAnim.value * 14,
+                      spreadRadius: _pulseAnim.value * 2),
+                ]
+              : [BoxShadow(color: Colors.black38, blurRadius: 6)],
+        ),
+        child: child,
       ),
       child: Column(children: [
-        Icon(done ? Icons.check_circle : Icons.garage,
-            color: done ? const Color(0xFF7DE85C) : color, size: 24),
-        Text(done ? 'DONE' : '×$left',
-            style: const TextStyle(
-                color: _ink, fontSize: 11, fontWeight: FontWeight.w900)),
+        const SizedBox(height: 5),
+        // Roller-door slats
+        for (var i = 0; i < 3; i++)
+          Container(
+            height: 3,
+            margin: const EdgeInsets.symmetric(horizontal: 9, vertical: 1.6),
+            decoration: BoxDecoration(
+              color: Colors.white.withOpacity(active ? .55 : .25),
+              borderRadius: BorderRadius.circular(99),
+            ),
+          ),
+        Icon(done ? Icons.check_circle : Icons.directions_car_filled,
+            color: done ? const Color(0xFF7DE85C) : Colors.white, size: 23),
+        Container(
+          margin: const EdgeInsets.only(bottom: 5, top: 1),
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 1.5),
+          decoration: BoxDecoration(
+            color: Colors.black.withOpacity(.45),
+            borderRadius: BorderRadius.circular(999),
+          ),
+          child: Text(done ? 'DONE' : '×$left',
+              style: const TextStyle(
+                  color: _ink, fontSize: 11, fontWeight: FontWeight.w900)),
+        ),
       ]),
     );
   }
@@ -1182,28 +1303,43 @@ class _GamePageState extends State<GamePage>
     return Expanded(
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 4),
-        child: OutlinedButton(
-          onPressed: tap,
-          style: OutlinedButton.styleFrom(
-            padding: const EdgeInsets.symmetric(vertical: 8),
-            backgroundColor: Colors.white.withOpacity(.08),
-            side: BorderSide(color: _cyan.withOpacity(.5)),
-            shape:
-                RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        child: InkWell(
+          onTap: tap,
+          borderRadius: BorderRadius.circular(18),
+          child: Container(
+            padding: const EdgeInsets.symmetric(vertical: 9),
+            decoration: BoxDecoration(
+              gradient: const LinearGradient(
+                colors: [Color(0xFF3B2A8F), Color(0xFF1B1440)],
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+              ),
+              borderRadius: BorderRadius.circular(18),
+              border: Border.all(color: _cyan.withOpacity(.75), width: 1.4),
+              boxShadow: [
+                BoxShadow(color: _cyan.withOpacity(.3), blurRadius: 12),
+                const BoxShadow(
+                    color: Colors.black45,
+                    blurRadius: 8,
+                    offset: Offset(0, 4)),
+              ],
+            ),
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              Icon(icon, color: _cyan, size: 23),
+              const SizedBox(height: 3),
+              Text(label,
+                  style: const TextStyle(
+                      color: _ink,
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w800)),
+              const Text('TEST AD',
+                  style: TextStyle(
+                      color: _amber,
+                      fontSize: 8.5,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: .8)),
+            ]),
           ),
-          child: Column(mainAxisSize: MainAxisSize.min, children: [
-            Icon(icon, color: _cyan, size: 22),
-            const SizedBox(height: 3),
-            Text(label,
-                style: const TextStyle(
-                    color: _ink, fontSize: 11.5, fontWeight: FontWeight.w800)),
-            Text('TEST AD',
-                style: TextStyle(
-                    color: _amber.withOpacity(.9),
-                    fontSize: 8.5,
-                    fontWeight: FontWeight.w800,
-                    letterSpacing: .8)),
-          ]),
         ),
       ),
     );
@@ -1213,80 +1349,149 @@ class _GamePageState extends State<GamePage>
     return LayoutBuilder(builder: (context, constraints) {
       final laneCount = game.lanes.length;
       final maxDepth = game.lanes.fold(1, (m, lane) => max(m, lane.length));
-      final carH = min(76.0, (constraints.maxHeight - 16) / maxDepth);
+      final laneW = (constraints.maxWidth - 20) / laneCount;
+      // Vertical car: width from the lane, height ~1.55x width,
+      // shrunk only when the queue is deep.
+      var carW = min(68.0, laneW - 26);
+      var carH = carW * 1.55;
+      final fitH = (constraints.maxHeight - 34) / maxDepth - 7;
+      if (carH > fitH) {
+        carH = max(46.0, fitH);
+        carW = carH / 1.55;
+      }
       return Padding(
         padding: const EdgeInsets.symmetric(horizontal: 10),
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             for (var l = 0; l < laneCount; l++)
-              Expanded(child: _lane(game, l, carH)),
+              Expanded(child: _lane(game, l, carW, carH, maxDepth)),
           ],
         ),
       );
     });
   }
 
-  Widget _lane(TrafficGame game, int lane, double carH) {
+  Widget _lane(
+      TrafficGame game, int lane, double carW, double carH, int maxDepth) {
     final cars = game.lanes[lane];
     final isHint = _hintLane == lane;
     return AnimatedBuilder(
       animation: Listenable.merge([_boardAnim, _shakeAnim, _pulseAnim]),
       builder: (_, __) {
-        final entrance =
-            Curves.easeOutBack.transform(min(1.0, _boardAnim.value * 1.4));
+        // Staggered entrance per lane.
+        final t = ((_boardAnim.value - lane * .09) / .72).clamp(0.0, 1.0);
+        final entrance = Curves.easeOutBack.transform(t);
         var dx = 0.0;
         if (_shakeLane == lane && _shakeAnim.isAnimating) {
           dx = sin(_shakeAnim.value * pi * 6) * 7 * (1 - _shakeAnim.value);
         }
         return Transform.translate(
-          offset: Offset(dx, (1 - entrance) * 46),
+          offset: Offset(dx, (1 - entrance) * 54),
           child: Opacity(
             opacity: entrance.clamp(0, 1),
             child: Container(
               margin: const EdgeInsets.symmetric(horizontal: 4),
               decoration: BoxDecoration(
-                color: const Color(0xFF1B1440).withOpacity(.88),
-                borderRadius: BorderRadius.circular(18),
+                gradient: const LinearGradient(
+                  colors: [Color(0xFF2E2270), Color(0xFF171038)],
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                ),
+                borderRadius: BorderRadius.circular(20),
                 border: Border.all(
                   color: isHint
                       ? _amber
-                      : _cyan.withOpacity(.28 + _pulseAnim.value * .12),
-                  width: isHint ? 3 : 1.4,
+                      : _cyan.withOpacity(.35 + _pulseAnim.value * .18),
+                  width: isHint ? 3 : 1.5,
                 ),
-                boxShadow: isHint
-                    ? [
-                        BoxShadow(
-                            color: _amber.withOpacity(.6), blurRadius: 20)
-                      ]
-                    : null,
+                boxShadow: [
+                  if (isHint)
+                    BoxShadow(color: _amber.withOpacity(.65), blurRadius: 22),
+                  const BoxShadow(
+                      color: Colors.black54,
+                      blurRadius: 12,
+                      offset: Offset(0, 6)),
+                ],
               ),
-              child: CustomPaint(
-                painter: const _RoadPainter(),
-                child: Column(
-                  children: [
-                    const SizedBox(height: 6),
-                    if (cars.isEmpty)
-                      const Padding(
-                        padding: EdgeInsets.only(top: 18),
-                        child: Icon(Icons.check_circle_outline,
-                            color: Colors.white24, size: 26),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(20),
+                child: CustomPaint(
+                  painter: _RoadPainter(_ambientAnim.value),
+                  child: Column(
+                    children: [
+                      // Exit gate at the top of the lane.
+                      Container(
+                        margin: const EdgeInsets.only(top: 6),
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 10, vertical: 2),
+                        decoration: BoxDecoration(
+                          gradient: const LinearGradient(
+                              colors: [_cyan, Color(0xFF9B6BFF)]),
+                          borderRadius: BorderRadius.circular(999),
+                          boxShadow: [
+                            BoxShadow(
+                                color: _cyan.withOpacity(.55), blurRadius: 10)
+                          ],
+                        ),
+                        child: const Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(Icons.arrow_upward_rounded,
+                                  size: 13, color: Colors.white),
+                              SizedBox(width: 3),
+                              Text('EXIT',
+                                  style: TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 9.5,
+                                      fontWeight: FontWeight.w900,
+                                      letterSpacing: 1.2)),
+                            ]),
                       ),
-                    for (var i = 0; i < cars.length; i++)
-                      GestureDetector(
-                        onTapDown: (d) => _tapCar(lane, i, d.globalPosition),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 5, vertical: 2.5),
-                          child: _CarView(
-                            color: _carColors[cars[i]],
-                            height: carH - 5,
-                            front: i == 0,
-                            dimmed: i > 0,
+                      const SizedBox(height: 5),
+                      if (cars.isEmpty)
+                        const Padding(
+                          padding: EdgeInsets.only(top: 16),
+                          child: Icon(Icons.check_circle,
+                              color: Color(0xFF7DE85C), size: 30),
+                        ),
+                      for (var i = 0; i < cars.length; i++)
+                        GestureDetector(
+                          onTapDown: (d) => _tapCar(lane, i, d.globalPosition),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 3.5),
+                            child: _CarView(
+                              color: _carColors[cars[i]],
+                              width: carW,
+                              height: carH,
+                              front: i == 0,
+                              dimmed: i > 0,
+                              seed: lane * 7 + i,
+                            ),
                           ),
                         ),
-                      ),
-                  ],
+                      // Empty queue slots so the lane never looks bare.
+                      for (var i = cars.length; i < maxDepth; i++)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 3.5),
+                          child: Container(
+                            width: carW,
+                            height: carH,
+                            decoration: BoxDecoration(
+                              color: Colors.white.withOpacity(.045),
+                              borderRadius:
+                                  BorderRadius.circular(carW * .3),
+                              border: Border.all(
+                                  color: Colors.white.withOpacity(.13),
+                                  width: 1.2),
+                            ),
+                            child: Icon(Icons.local_parking_rounded,
+                                color: Colors.white.withOpacity(.14),
+                                size: carW * .42),
+                          ),
+                        ),
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -1298,26 +1503,53 @@ class _GamePageState extends State<GamePage>
 
   Widget _flyingCar(_FlyingCar car) {
     final size = MediaQuery.of(context).size;
-    final target = Offset(size.width / 2, 185);
+    final target = Offset(size.width / 2, 178);
     return TweenAnimationBuilder<double>(
       key: ValueKey(car.id),
       tween: Tween(begin: 0, end: 1),
-      duration: const Duration(milliseconds: 480),
-      curve: Curves.easeInOut,
+      duration: const Duration(milliseconds: 620),
+      curve: Curves.easeInOutCubic,
       onEnd: () => _carArrived(car),
       builder: (_, t, __) {
-        final pos =
-            Offset.lerp(car.from, target, t)! + Offset(0, -sin(t * pi) * 46);
-        return Positioned(
-          left: pos.dx - 34,
-          top: pos.dy - 30,
-          width: 68,
-          child: Transform.scale(
-            scale: 1 - t * .35,
-            child:
-                _CarView(color: _carColors[car.color], height: 60, front: true),
+        Offset posAt(double tt) {
+          final p = Offset.lerp(car.from, target, tt)!;
+          return p + Offset(sin(tt * pi) * 26, -sin(tt * pi) * 58);
+        }
+
+        final pos = posAt(t);
+        final ahead = posAt(min(1.0, t + .04));
+        final angle = atan2(ahead.dx - pos.dx, -(ahead.dy - pos.dy)) * .45;
+        final scale = 1 - t * .42;
+        return Stack(children: [
+          // Neon trail ghosts.
+          for (var g = 4; g >= 1; g--)
+            if (t - g * .055 > 0)
+              Positioned(
+                left: posAt(t - g * .055).dx - 27 * scale,
+                top: posAt(t - g * .055).dy - 42 * scale,
+                child: Opacity(
+                  opacity: .34 - g * .07,
+                  child: _CarView(
+                      color: _carColors[car.color],
+                      width: 54 * scale,
+                      height: 84 * scale,
+                      front: true,
+                      ghost: true),
+                ),
+              ),
+          Positioned(
+            left: pos.dx - 27 * scale,
+            top: pos.dy - 42 * scale,
+            child: Transform.rotate(
+              angle: angle,
+              child: _CarView(
+                  color: _carColors[car.color],
+                  width: 54 * scale,
+                  height: 84 * scale,
+                  front: true),
+            ),
           ),
-        );
+        ]);
       },
     );
   }
@@ -1496,93 +1728,88 @@ class _GamePageState extends State<GamePage>
   }
 }
 
-/// Glossy top-down neon car. Front cars glow with headlights;
-/// blocked cars behind are dimmed.
-class _CarView extends StatelessWidget {
+/// Glossy vertical top-down neon car: gradient paint, glass cabin
+/// with reflection, roof, mirrors, wheels with hubcaps, headlights
+/// with beams (front car), taillights, spoiler and plate. The front
+/// car idles with a gentle bob and pulsing glow.
+class _CarView extends StatefulWidget {
   const _CarView({
     required this.color,
+    required this.width,
     required this.height,
     this.front = false,
     this.dimmed = false,
+    this.ghost = false,
+    this.seed = 0,
   });
   final Color color;
+  final double width;
   final double height;
   final bool front;
   final bool dimmed;
+  final bool ghost;
+  final int seed;
+
+  @override
+  State<_CarView> createState() => _CarViewState();
+}
+
+class _CarViewState extends State<_CarView>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _idle = AnimationController(
+      vsync: this,
+      duration: Duration(milliseconds: 1150 + (widget.seed % 5) * 130));
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.front && !widget.ghost) _idle.repeat(reverse: true);
+  }
+
+  @override
+  void dispose() {
+    _idle.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
-    final dark = Color.lerp(color, Colors.black, .42)!;
-    final light = Color.lerp(color, Colors.white, .45)!;
-    return Opacity(
-      opacity: dimmed ? .62 : 1,
-      child: Container(
-        height: height,
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            colors: [light, color, dark],
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-          ),
-          borderRadius: BorderRadius.circular(height * .3),
-          border: Border.all(
-              color: front ? Colors.white : Colors.white38,
-              width: front ? 2 : 1),
-          boxShadow: [
-            BoxShadow(
-                color: color.withOpacity(front ? .75 : .3),
-                blurRadius: front ? 16 : 6,
-                offset: const Offset(0, 3)),
-          ],
-        ),
+    final w = widget.width;
+    final h = widget.height;
+    final color = widget.color;
+    final dark = Color.lerp(color, Colors.black, .48)!;
+    final mid = Color.lerp(color, Colors.black, .12)!;
+    final light = Color.lerp(color, Colors.white, .55)!;
+    final body = Opacity(
+      opacity: widget.dimmed ? .66 : 1,
+      child: SizedBox(
+        width: w,
+        height: h,
         child: Stack(
+          clipBehavior: Clip.none,
           children: [
-            // Windshield + roof
-            Positioned(
-              left: height * .22,
-              right: height * .22,
-              top: height * .14,
-              height: height * .3,
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  color: const Color(0xFF101A33).withOpacity(.92),
-                  borderRadius: BorderRadius.circular(height * .12),
-                  border: Border.all(color: Colors.white30),
+            // Headlight beams (front car only).
+            if (widget.front && !widget.ghost)
+              Positioned(
+                left: w * .06,
+                right: w * .06,
+                top: -h * .3,
+                height: h * .32,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      colors: [
+                        const Color(0xFFFFE98A).withOpacity(0),
+                        const Color(0xFFFFE98A).withOpacity(.34),
+                      ],
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                    ),
+                    borderRadius: BorderRadius.circular(w),
+                  ),
                 ),
               ),
-            ),
-            Positioned(
-              left: height * .3,
-              right: height * .3,
-              top: height * .5,
-              height: height * .26,
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  color: dark.withOpacity(.85),
-                  borderRadius: BorderRadius.circular(height * .1),
-                ),
-              ),
-            ),
-            // Racing stripe
-            Positioned(
-              left: 0,
-              right: 0,
-              top: height * .46,
-              height: max(2.0, height * .07),
-              child: ColoredBox(color: Colors.white.withOpacity(.75)),
-            ),
-            // Headlights
-            Positioned(
-              left: height * .1,
-              top: 3,
-              child: _light(height),
-            ),
-            Positioned(
-              right: height * .1,
-              top: 3,
-              child: _light(height),
-            ),
-            // Wheels
+            // Wheels with hubcaps, tucked under the body edges.
             for (final (left, top) in <(bool, bool)>[
               (true, true),
               (false, true),
@@ -1590,55 +1817,393 @@ class _CarView extends StatelessWidget {
               (false, false),
             ])
               Positioned(
-                left: left ? -2 : null,
-                right: left ? null : -2,
-                top: top ? height * .16 : null,
-                bottom: top ? null : height * .16,
+                left: left ? -w * .07 : null,
+                right: left ? null : -w * .07,
+                top: top ? h * .13 : null,
+                bottom: top ? null : h * .13,
                 child: Container(
-                  width: 6,
-                  height: height * .2,
+                  width: w * .17,
+                  height: h * .17,
                   decoration: BoxDecoration(
-                    color: const Color(0xFF14101F),
-                    borderRadius: BorderRadius.circular(3),
+                    gradient: const LinearGradient(colors: [
+                      Color(0xFF3A3450),
+                      Color(0xFF0E0B1A),
+                    ]),
+                    borderRadius: BorderRadius.circular(w * .08),
+                    border: Border.all(color: Colors.white24),
+                  ),
+                  child: Center(
+                    child: Container(
+                      width: w * .07,
+                      height: w * .07,
+                      decoration: const BoxDecoration(
+                        gradient: RadialGradient(colors: [
+                          Colors.white,
+                          Color(0xFF8E8AA8),
+                        ]),
+                        shape: BoxShape.circle,
+                      ),
+                    ),
                   ),
                 ),
               ),
+            // Body: rich multi-stop glossy paint.
+            Positioned.fill(
+              child: Container(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    colors: [light, color, mid, dark],
+                    stops: const [0, .34, .68, 1],
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                  ),
+                  borderRadius: BorderRadius.only(
+                    topLeft: Radius.circular(w * .42),
+                    topRight: Radius.circular(w * .42),
+                    bottomLeft: Radius.circular(w * .3),
+                    bottomRight: Radius.circular(w * .3),
+                  ),
+                  border: Border.all(
+                      color: widget.front ? Colors.white : Colors.white38,
+                      width: widget.front ? 2 : 1.1),
+                  boxShadow: [
+                    BoxShadow(
+                        color: color.withOpacity(widget.front ? .8 : .32),
+                        blurRadius: widget.front ? 20 : 8,
+                        offset: const Offset(0, 4)),
+                    const BoxShadow(
+                        color: Colors.black54,
+                        blurRadius: 10,
+                        offset: Offset(0, 7)),
+                  ],
+                ),
+              ),
+            ),
+            // Gloss sweep down the left flank.
+            Positioned(
+              left: w * .1,
+              top: h * .05,
+              bottom: h * .08,
+              width: w * .2,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    colors: [
+                      Colors.white.withOpacity(.5),
+                      Colors.white.withOpacity(.02),
+                    ],
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                  ),
+                  borderRadius: BorderRadius.circular(w),
+                ),
+              ),
+            ),
+            // Hood crease lines.
+            for (final fx in [.3, .7])
+              Positioned(
+                left: w * fx,
+                top: h * .06,
+                height: h * .15,
+                width: 1.6,
+                child: ColoredBox(color: dark.withOpacity(.55)),
+              ),
+            // Windshield (glass with sky reflection).
+            Positioned(
+              left: w * .14,
+              right: w * .14,
+              top: h * .2,
+              height: h * .17,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: const LinearGradient(
+                    colors: [
+                      Color(0xFFBDEFFF),
+                      Color(0xFF274B8F),
+                      Color(0xFF0D1730),
+                    ],
+                    stops: [0, .45, 1],
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                  ),
+                  borderRadius: BorderRadius.only(
+                    topLeft: Radius.circular(w * .24),
+                    topRight: Radius.circular(w * .24),
+                    bottomLeft: Radius.circular(w * .08),
+                    bottomRight: Radius.circular(w * .08),
+                  ),
+                  border: Border.all(color: Colors.white.withOpacity(.45)),
+                ),
+              ),
+            ),
+            // Roof panel with sunroof.
+            Positioned(
+              left: w * .17,
+              right: w * .17,
+              top: h * .4,
+              height: h * .26,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    colors: [light, mid],
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                  ),
+                  borderRadius: BorderRadius.circular(w * .16),
+                  border: Border.all(color: Colors.white38),
+                ),
+                child: Center(
+                  child: Container(
+                    width: w * .34,
+                    height: h * .13,
+                    decoration: BoxDecoration(
+                      gradient: const LinearGradient(colors: [
+                        Color(0xFF9ADFFF),
+                        Color(0xFF16264D),
+                      ]),
+                      borderRadius: BorderRadius.circular(w * .09),
+                      border: Border.all(color: Colors.white.withOpacity(.4)),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            // Rear window.
+            Positioned(
+              left: w * .16,
+              right: w * .16,
+              top: h * .69,
+              height: h * .11,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: const LinearGradient(
+                    colors: [Color(0xFF274B8F), Color(0xFF0D1730)],
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                  ),
+                  borderRadius: BorderRadius.circular(w * .1),
+                  border: Border.all(color: Colors.white.withOpacity(.35)),
+                ),
+              ),
+            ),
+            // Mirrors.
+            for (final left in [true, false])
+              Positioned(
+                left: left ? -w * .1 : null,
+                right: left ? null : -w * .1,
+                top: h * .3,
+                child: Container(
+                  width: w * .16,
+                  height: h * .07,
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(colors: [light, dark]),
+                    borderRadius: BorderRadius.circular(w * .07),
+                    border: Border.all(color: Colors.white38),
+                  ),
+                ),
+              ),
+            // Headlights.
+            for (final left in [true, false])
+              Positioned(
+                left: left ? w * .12 : null,
+                right: left ? null : w * .12,
+                top: h * .035,
+                child: Container(
+                  width: w * .2,
+                  height: h * .055,
+                  decoration: BoxDecoration(
+                    gradient: const RadialGradient(colors: [
+                      Colors.white,
+                      Color(0xFFFFE98A),
+                    ]),
+                    borderRadius: BorderRadius.circular(99),
+                    boxShadow: widget.front
+                        ? const [
+                            BoxShadow(
+                                color: Color(0xFFFFE98A), blurRadius: 14)
+                          ]
+                        : null,
+                  ),
+                ),
+              ),
+            // Spoiler + taillights + plate.
+            Positioned(
+              left: w * .08,
+              right: w * .08,
+              bottom: h * .085,
+              height: h * .045,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(colors: [dark, color, dark]),
+                  borderRadius: BorderRadius.circular(99),
+                  border: Border.all(color: Colors.white30),
+                ),
+              ),
+            ),
+            for (final left in [true, false])
+              Positioned(
+                left: left ? w * .12 : null,
+                right: left ? null : w * .12,
+                bottom: h * .025,
+                child: Container(
+                  width: w * .2,
+                  height: h * .04,
+                  decoration: BoxDecoration(
+                    gradient: const LinearGradient(colors: [
+                      Color(0xFFFF8FA3),
+                      Color(0xFFFF1744),
+                    ]),
+                    borderRadius: BorderRadius.circular(99),
+                    boxShadow: const [
+                      BoxShadow(color: Color(0xFFFF1744), blurRadius: 8)
+                    ],
+                  ),
+                ),
+              ),
+            Positioned(
+              left: w * .36,
+              right: w * .36,
+              bottom: h * .018,
+              height: h * .045,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: Colors.white.withOpacity(.92),
+                  borderRadius: BorderRadius.circular(3),
+                ),
+              ),
+            ),
           ],
         ),
       ),
     );
+    if (!widget.front || widget.ghost) return body;
+    // Idle bob + glow breathing for the front car.
+    return AnimatedBuilder(
+      animation: _idle,
+      builder: (_, child) => Transform.translate(
+        offset: Offset(0, -2.6 * Curves.easeInOut.transform(_idle.value)),
+        child: Transform.scale(
+            scale: 1 + _idle.value * .022, child: child),
+      ),
+      child: body,
+    );
   }
-
-  Widget _light(double h) => Container(
-        width: h * .14,
-        height: h * .1,
-        decoration: BoxDecoration(
-          color: front ? const Color(0xFFFFF6C9) : Colors.white54,
-          borderRadius: BorderRadius.circular(99),
-          boxShadow: front
-              ? const [BoxShadow(color: Color(0xFFFFE98A), blurRadius: 10)]
-              : null,
-        ),
-      );
 }
 
-/// Dashed centre line down each lane.
+/// Road surface: asphalt sheen, neon edge lines, animated centre
+/// dashes flowing toward the exit, and a crosswalk at the top.
 class _RoadPainter extends CustomPainter {
-  const _RoadPainter();
+  const _RoadPainter(this.t);
+  final double t;
   @override
   void paint(Canvas canvas, Size size) {
-    final paint = Paint()
-      ..color = _amber.withOpacity(.4)
-      ..strokeWidth = 3
+    final asphalt = Paint()
+      ..shader = const LinearGradient(
+        colors: [Color(0xFF241A52), Color(0xFF120B33)],
+        begin: Alignment.topCenter,
+        end: Alignment.bottomCenter,
+      ).createShader(Offset.zero & size);
+    canvas.drawRect(Offset.zero & size, asphalt);
+    // Neon edge lines.
+    for (final x in [7.0, size.width - 7]) {
+      canvas.drawLine(
+        Offset(x, 8),
+        Offset(x, size.height - 8),
+        Paint()
+          ..color = _cyan.withOpacity(.5)
+          ..strokeWidth = 2.4
+          ..strokeCap = StrokeCap.round,
+      );
+    }
+    // Animated centre dashes (flow upward to the exit).
+    final dash = Paint()
+      ..color = _amber.withOpacity(.75)
+      ..strokeWidth = 3.4
       ..strokeCap = StrokeCap.round;
     final x = size.width / 2;
-    for (var y = 10.0; y < size.height - 12; y += 26) {
-      canvas.drawLine(Offset(x, y), Offset(x, y + 13), paint);
+    final shift = (t * 34) % 34;
+    for (var y = size.height - shift; y > 26; y -= 34) {
+      canvas.drawLine(Offset(x, y), Offset(x, y - 17), dash);
+    }
+    // Crosswalk stripes under the exit gate.
+    final stripe = Paint()..color = Colors.white.withOpacity(.2);
+    for (var i = 0; i < 4; i++) {
+      final sx = 14 + i * (size.width - 28) / 4;
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+            Rect.fromLTWH(sx, 30, (size.width - 28) / 4 - 7, 7),
+            const Radius.circular(3)),
+        stripe,
+      );
     }
   }
 
   @override
-  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
+  bool shouldRepaint(covariant _RoadPainter oldDelegate) => oldDelegate.t != t;
+}
+
+/// Floating neon dust drifting up over the whole scene.
+class _AmbientPainter extends CustomPainter {
+  const _AmbientPainter(this.t);
+  final double t;
+  @override
+  void paint(Canvas canvas, Size size) {
+    final rng = Random(41);
+    for (var i = 0; i < 46; i++) {
+      final bx = rng.nextDouble();
+      final by = rng.nextDouble();
+      final speed = .25 + rng.nextDouble() * .6;
+      final y = (1 - ((by + t * speed) % 1)) * size.height;
+      final x = bx * size.width + sin((t * 2 + i) * pi) * 9;
+      final r = .8 + rng.nextDouble() * 2.1;
+      final color = _carColors[i % _carColors.length];
+      canvas.drawCircle(
+          Offset(x, y), r * 2.6, Paint()..color = color.withOpacity(.13));
+      canvas.drawCircle(
+          Offset(x, y), r, Paint()..color = color.withOpacity(.55));
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _AmbientPainter oldDelegate) =>
+      oldDelegate.t != t;
+}
+
+/// Spark burst when a car lands in its garage.
+class _BurstPainter extends CustomPainter {
+  const _BurstPainter(this.t, this.color, this.seed);
+  final double t;
+  final Color color;
+  final int seed;
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (t >= 1) return;
+    final center = Offset(size.width / 2, size.height / 2);
+    final rng = Random(seed * 31 + 7);
+    for (var i = 0; i < 26; i++) {
+      final angle = rng.nextDouble() * pi * 2;
+      final dist = (18 + rng.nextDouble() * 52) * Curves.easeOut.transform(t);
+      final pos = center + Offset(cos(angle), sin(angle)) * dist;
+      final r = (3.4 - t * 2.4) * (0.6 + rng.nextDouble() * .8);
+      final c = i % 3 == 0 ? _amber : color;
+      canvas.drawCircle(
+          pos, r * 2.4, Paint()..color = c.withOpacity(.22 * (1 - t)));
+      canvas.drawCircle(
+          pos, max(.6, r), Paint()..color = c.withOpacity(.95 * (1 - t)));
+    }
+    // Expanding ring.
+    canvas.drawCircle(
+      center,
+      12 + t * 54,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 3 * (1 - t) + .5
+        ..color = color.withOpacity(.7 * (1 - t)),
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _BurstPainter oldDelegate) => oldDelegate.t != t;
 }
 
 /// Midnight-violet gradient, stars and a neon skyline silhouette.
@@ -1649,7 +2214,7 @@ class _NightCity extends StatelessWidget {
     return const DecoratedBox(
       decoration: BoxDecoration(
         gradient: LinearGradient(
-          colors: [Color(0xFF2A1B63), _midnight, Color(0xFF0A0520)],
+          colors: [Color(0xFF3D2585), Color(0xFF1B0F4D), _midnight, Color(0xFF07031A)],
           begin: Alignment.topCenter,
           end: Alignment.bottomCenter,
         ),
@@ -1664,39 +2229,58 @@ class _SkylinePainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     final rng = Random(7);
-    final star = Paint()..color = Colors.white.withOpacity(.7);
-    for (var i = 0; i < 70; i++) {
-      canvas.drawCircle(
-        Offset(rng.nextDouble() * size.width,
-            rng.nextDouble() * size.height * .55),
-        rng.nextDouble() * 1.5 + .5,
-        star,
+    // Aurora glow bands across the top (behind the HUD, no overlap).
+    for (final (color, y, alpha) in <(Color, double, double)>[
+      (_cyan, .02, .16),
+      (const Color(0xFF9B6BFF), .07, .18),
+      (const Color(0xFFFF3EA5), .12, .12),
+    ]) {
+      canvas.drawOval(
+        Rect.fromCenter(
+            center: Offset(size.width / 2, size.height * y),
+            width: size.width * 1.5,
+            height: size.height * .16),
+        Paint()..color = color.withOpacity(alpha),
       );
     }
-    // Moon glow
-    canvas.drawCircle(Offset(size.width * .86, size.height * .09), 30,
-        Paint()..color = const Color(0xFFFFF3C4).withOpacity(.9));
-    canvas.drawCircle(Offset(size.width * .86, size.height * .09), 52,
-        Paint()..color = const Color(0xFFFFF3C4).withOpacity(.16));
-    // Buildings with lit windows, along the bottom.
-    final building = Paint()..color = const Color(0xFF0D0726);
-    final windowPaint = Paint()..color = _amber.withOpacity(.85);
-    final windowCyan = Paint()..color = _cyan.withOpacity(.8);
+    // Stars.
+    for (var i = 0; i < 80; i++) {
+      final tw = .35 + rng.nextDouble() * .6;
+      canvas.drawCircle(
+        Offset(rng.nextDouble() * size.width,
+            rng.nextDouble() * size.height * .6),
+        rng.nextDouble() * 1.4 + .5,
+        Paint()..color = Colors.white.withOpacity(tw),
+      );
+    }
+    // Soft distant skyline with round lit windows, low at the bottom.
+    final building = Paint()..color = const Color(0xFF0D0726).withOpacity(.85);
     var x = -10.0;
     final rng2 = Random(11);
     while (x < size.width) {
-      final w = 34 + rng2.nextDouble() * 46;
-      final h = 60 + rng2.nextDouble() * 130;
-      canvas.drawRect(Rect.fromLTWH(x, size.height - h, w, h), building);
-      for (var wy = size.height - h + 12; wy < size.height - 14; wy += 18) {
-        for (var wx = x + 7; wx < x + w - 8; wx += 15) {
-          if (rng2.nextDouble() < .42) {
-            canvas.drawRect(Rect.fromLTWH(wx, wy, 6, 8),
-                rng2.nextBool() ? windowPaint : windowCyan);
+      final w = 36 + rng2.nextDouble() * 48;
+      final h = 34 + rng2.nextDouble() * 62;
+      canvas.drawRRect(
+        RRect.fromRectAndCorners(
+          Rect.fromLTWH(x, size.height - h, w, h),
+          topLeft: const Radius.circular(6),
+          topRight: const Radius.circular(6),
+        ),
+        building,
+      );
+      for (var wy = size.height - h + 11; wy < size.height - 9; wy += 15) {
+        for (var wx = x + 8; wx < x + w - 8; wx += 14) {
+          if (rng2.nextDouble() < .4) {
+            canvas.drawCircle(
+                Offset(wx, wy),
+                2,
+                Paint()
+                  ..color = (rng2.nextBool() ? _amber : _cyan)
+                      .withOpacity(.55));
           }
         }
       }
-      x += w + 4;
+      x += w + 5;
     }
   }
 
@@ -1721,7 +2305,15 @@ class _ConfettiPainter extends CustomPainter {
       canvas.save();
       canvas.translate(x, y);
       canvas.rotate(t * 9 + i);
-      canvas.drawRect(const Rect.fromLTWH(-4, -2.5, 8, 5), paint);
+      if (i % 3 == 0) {
+        canvas.drawCircle(Offset.zero, 3.6, paint);
+      } else {
+        canvas.drawRRect(
+            RRect.fromRectAndRadius(
+                const Rect.fromLTWH(-5, -2.2, 10, 4.4),
+                const Radius.circular(2.2)),
+            paint);
+      }
       canvas.restore();
     }
   }

@@ -2,7 +2,7 @@
 
 Premium neon night-city traffic-sorting game (midnight violet /
 electric cyan / amber), package `com.sajib.neon_traffic_sort`,
-version 1.0.0+1. Game #4 of the 50-game list.
+version 1.0.1+2. Game #4 of the 50-game list.
 
 ## Play
 Neon cars queue in lanes under colour garages. The NEXT banner shows
