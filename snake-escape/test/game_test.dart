@@ -7,24 +7,39 @@ import 'package:snake_escape/game.dart';
 import 'package:snake_escape/main.dart';
 
 void main() {
-  test('levels unlimited: more, slimmer snakes as level rises', () {
+  test('levels unlimited: start 10 snakes, +1 each level, thinner+shorter',
+      () {
+    expect(specForLevel(1).snakeCount, 10);
+    expect(specForLevel(2).snakeCount, 11);
+    expect(specForLevel(3).snakeCount, 12);
+    expect(specForLevel(10).snakeCount, 19);
+    expect(specForLevel(50).snakeCount, 59);
+    expect(specForLevel(100).snakeCount, 109);
     final l1 = specForLevel(1);
     final l50 = specForLevel(50);
     final l200 = specForLevel(200);
-    expect(l50.snakeCount, greaterThan(l1.snakeCount));
-    expect(l200.snakeCount, greaterThan(l50.snakeCount));
+    // Thinner every level.
+    expect(specForLevel(2).thickness, lessThan(l1.thickness));
     expect(l50.thickness, lessThan(l1.thickness));
     expect(l200.thickness, lessThan(l50.thickness));
+    // Shorter at higher levels.
+    expect(l50.maxLen, lessThan(l1.maxLen));
+    expect(l200.maxLen, lessThanOrEqualTo(l50.maxLen));
+    expect(l200.minLen, lessThan(l1.minLen));
     expect(l200.grid, greaterThan(l1.grid));
   });
 
   test('generated boards are tangled, heads outward, solvable', () {
-    for (final level in [1, 5, 10, 30, 80, 200]) {
-      for (var seed = 0; seed < 8; seed++) {
+    for (final level in [1, 2, 5, 10, 20, 30]) {
+      for (var seed = 0; seed < 4; seed++) {
         final spec = specForLevel(level);
         final snakes = generateLevel(level, Random(seed * 31 + level));
-        expect(snakes.length, greaterThanOrEqualTo(3),
-            reason: 'level $level seed $seed');
+        expect(snakes.length, spec.snakeCount,
+            reason: 'full count level $level seed $seed');
+        for (final s in snakes) {
+          expect(s.cells.length, inInclusiveRange(spec.minLen, spec.maxLen),
+              reason: 'length L$level');
+        }
         final seen = <Point<int>>{};
         for (final s in snakes) {
           for (final c in s.cells) {

@@ -50,23 +50,35 @@ class Snake {
 }
 
 class LevelSpec {
-  const LevelSpec(this.grid, this.snakeCount, this.thickness, this.seconds);
+  const LevelSpec(this.grid, this.snakeCount, this.thickness, this.seconds,
+      this.minLen, this.maxLen);
   final int grid;
   final int snakeCount;
   final double thickness; // body width as a fraction of a cell
   final int seconds;
+  final int minLen; // snake length in cells
+  final int maxLen;
 }
 
-/// Unlimited difficulty: grid grows, snakes multiply, bodies get
-/// slimmer every level, tangles tighten. Never caps out.
+/// Unlimited difficulty: Level 1 starts with 10 snakes and every
+/// level adds exactly one more. As levels rise the snakes get
+/// thinner and shorter, the nest grows to fit them, and tangles
+/// tighten. Never caps out.
 LevelSpec specForLevel(int level) {
-  final grid = min(13, 6 + level ~/ 12);
-  final wanted = 5 + (level * 0.75).round();
-  final cap = (grid * grid) ~/ 5;
-  final count = min(wanted, cap);
-  final thickness = max(0.34, 0.80 - level * 0.004);
-  final seconds = (50 + count * 7 - min(level, 60)).clamp(45, 360).toInt();
-  return LevelSpec(grid, count, thickness, seconds);
+  final count = 9 + level; // L1 = 10, L2 = 11, L3 = 12, ...
+  // Thinner every level (0.81 of a cell at L1, ~0.51 at L50,
+  // ~0.37 at L100), floored so they stay tappable/visible.
+  final thickness = max(0.22, 0.82 / (1 + level * 0.012));
+  // Shorter every level: 3-6 cells at L1, 3-5 by L13, 3-4 by L25,
+  // 3 by L37, and 2-3 from L80 on.
+  final maxLen = max(3, 6 - (level - 1) ~/ 12);
+  final minLen = level >= 80 ? 2 : 3;
+  // Nest grows so the extra snake always fits at a tangled density.
+  final avgLen = (minLen + maxLen) / 2;
+  final density = count > 100 ? 0.44 : 0.5;
+  final grid = max(8, sqrt(count * avgLen / density).ceil());
+  final seconds = (60 + count * 6).clamp(60, 900).toInt();
+  return LevelSpec(grid, count, thickness, seconds, minLen, maxLen);
 }
 
 const List<Point<int>> _dirs = [
@@ -86,12 +98,18 @@ List<Snake> generateLevel(int level, [Random? rng]) {
   final grid = spec.grid;
   final random = rng ?? Random(level * 7919 + DateTime.now().microsecond);
   var best = <Snake>[];
-  for (var boardTry = 0; boardTry < 60; boardTry++) {
+  // Fewer full-board retries on huge levels; per-snake attempts
+  // scale with the snake count so 10 + 1/level actually places.
+  final boardTries = spec.snakeCount > 60 ? 8 : 60;
+  for (var boardTry = 0; boardTry < boardTries; boardTry++) {
     final snakes = <Snake>[];
     final occupied = <Point<int>>{};
     var attempts = 0;
-    while (snakes.length < spec.snakeCount && attempts < 4000) {
+    var sincePlaced = 0;
+    while (snakes.length < spec.snakeCount &&
+        attempts < spec.snakeCount * 600) {
       attempts++;
+      sincePlaced++;
       final dir = _dirs[random.nextInt(4)];
       // Head in the outer half, pointing outward.
       final head = _outerHead(grid, dir, random);
@@ -104,8 +122,16 @@ List<Snake> generateLevel(int level, [Random? rng]) {
       if (occupied.contains(head) || laneCells.any(occupied.contains)) {
         continue;
       }
-      final maxLen = min(8, 4 + level ~/ 15);
-      final length = 3 + random.nextInt(maxLen - 2);
+      // Length from the spec (shorter at higher levels). If a slot
+      // keeps failing, fall back to the shortest snake so the full
+      // 10 + 1/level count still fits the nest.
+      var length = spec.minLen +
+          (spec.maxLen > spec.minLen
+              ? random.nextInt(spec.maxLen - spec.minLen + 1)
+              : 0);
+      if (sincePlaced > (spec.snakeCount > 60 ? 100 : 250)) {
+        length = spec.minLen;
+      }
       // Random-walk the body backwards from the head, coiling.
       final body = <Point<int>>[head];
       final forbidden = {...occupied, ...laneCells, head};
@@ -147,6 +173,7 @@ List<Snake> generateLevel(int level, [Random? rng]) {
         golden: snakes.length == 0 && level % 3 == 0,
       ));
       occupied.addAll(cells);
+      sincePlaced = 0;
     }
     if (snakes.length > best.length) best = snakes;
     if (snakes.length >= spec.snakeCount) break;

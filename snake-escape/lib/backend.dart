@@ -75,7 +75,7 @@ class Backend {
       'platform': Platform.operatingSystem,
       'osVersion': Platform.operatingSystemVersion,
       'app': 'snake_escape',
-      'appVersion': '1.0.0',
+      'appVersion': '1.0.1',
       'clientTime': DateTime.now().toUtc().toIso8601String(),
       ...extra,
     };
