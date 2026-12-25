@@ -1,4 +1,7 @@
-// Prism Pop dashboard data layer.
+// Multi-app owner dashboard data layer: ONE dashboard controls every
+// app (Prism Pop, Snake Escape, future apps). All apps write events to
+// the shared Firestore collection, tagged with an `app` field; older
+// Prism Pop events without the field count as prism_pop.
 //
 // Scale design (Play Store = thousands of users): the dashboard never
 // downloads the whole collection. It asks Firestore for only the
@@ -18,11 +21,22 @@ import 'package:flutter/services.dart';
 
 const int kEventLimit = 5000;
 
+const Map<String, String> kAppLabels = {
+  'prism_pop': 'Prism Pop',
+  'snake_escape': 'Snake Escape',
+};
+
+String appLabelOf(String app) =>
+    kAppLabels[app] ??
+    app.split('_').map((w) => w.isEmpty ? w : '${w[0].toUpperCase()}${w.substring(1)}').join(' ');
+
 class GameEvent {
   GameEvent(this.fields);
   final Map<String, Object?> fields;
 
   String get type => fields['type'] as String? ?? 'unknown';
+  String get app => fields['app'] as String? ?? 'prism_pop';
+  String get appLabel => appLabelOf(app);
   String get deviceId => fields['deviceId'] as String? ?? 'unknown';
   String get shortId =>
       deviceId.length > 8 ? deviceId.substring(0, 8) : deviceId;
@@ -96,11 +110,12 @@ List<GameEvent> cleanEvents(List<GameEvent> events) {
     if (e.type != 'install') continue;
     final t = e.time;
     if (t == null) continue;
-    final prev = installAt[e.deviceId];
-    if (prev == null || t.isBefore(prev)) installAt[e.deviceId] = t;
+    final key = '${e.app}|${e.deviceId}';
+    final prev = installAt[key];
+    if (prev == null || t.isBefore(prev)) installAt[key] = t;
   }
   return events.where((e) {
-    final installed = installAt[e.deviceId];
+    final installed = installAt['${e.app}|${e.deviceId}'];
     if (installed == null) return false;
     final t = e.time;
     return t == null || !t.isBefore(installed);
@@ -109,6 +124,7 @@ List<GameEvent> cleanEvents(List<GameEvent> events) {
 
 class PlayerRow {
   PlayerRow({
+    required this.app,
     required this.deviceId,
     required this.appVersion,
     required this.osVersion,
@@ -122,6 +138,7 @@ class PlayerRow {
     required this.events,
   });
 
+  final String app;
   final String deviceId;
   final String appVersion;
   final String osVersion;
@@ -136,6 +153,7 @@ class PlayerRow {
 
   String get shortId =>
       deviceId.length > 8 ? deviceId.substring(0, 8) : deviceId;
+  String get appLabel => appLabelOf(app);
 
   bool activeWithin(Duration d, DateTime now) =>
       lastSeen != null && now.difference(lastSeen!).abs() <= d;
@@ -148,6 +166,7 @@ enum PlayerSort { recent, bestScore, sessions, adViews, newestInstall }
 List<PlayerRow> filterPlayers(
   List<PlayerRow> players, {
   String query = '',
+  String? app,
   String? appVersion,
   int? activeDays, // seen within last N days (null = all)
   PlayerSort sort = PlayerSort.recent,
@@ -159,9 +178,11 @@ List<PlayerRow> filterPlayers(
     if (q.isNotEmpty &&
         !p.deviceId.toLowerCase().contains(q) &&
         !p.osVersion.toLowerCase().contains(q) &&
-        !p.appVersion.toLowerCase().contains(q)) {
+        !p.appVersion.toLowerCase().contains(q) &&
+        !p.appLabel.toLowerCase().contains(q)) {
       return false;
     }
+    if (app != null && p.app != app) return false;
     if (appVersion != null && p.appVersion != appVersion) return false;
     if (activeDays != null &&
         !p.activeWithin(Duration(days: activeDays), at)) {
@@ -185,32 +206,61 @@ List<PlayerRow> filterPlayers(
 }
 
 class DashboardStats {
-  DashboardStats(List<GameEvent> rawEvents, {DateTime? now})
+  DashboardStats(List<GameEvent> rawEvents, {DateTime? now, this.appFilter})
       : now = now ?? DateTime.now(),
-        events = cleanEvents(rawEvents);
+        allEvents = cleanEvents(rawEvents),
+        events = cleanEvents(rawEvents)
+            .where((e) => appFilter == null || e.app == appFilter)
+            .toList();
 
-  final List<GameEvent> events; // clean, newest first
+  final List<GameEvent> allEvents; // every app, clean, newest first
+  final List<GameEvent> events; // selected app (or all), clean
+  final String? appFilter; // null = all apps together
   final DateTime now;
+
+  /// Every app seen in the data (future apps appear automatically).
+  List<String> get apps {
+    final seen = allEvents.map((e) => e.app).toSet().toList()..sort();
+    return seen;
+  }
+
+  /// Per-app headline numbers for the overview panel.
+  Map<String, ({int players, int sessions, int adViews, int bestScore})>
+      get perApp {
+    final out =
+        <String, ({int players, int sessions, int adViews, int bestScore})>{};
+    for (final app in apps) {
+      final ev = allEvents.where((e) => e.app == app).toList();
+      out[app] = (
+        players: ev.map((e) => e.deviceId).toSet().length,
+        sessions: ev.where((e) => e.type == 'game_start').length,
+        adViews: ev.where((e) => e.type.startsWith('ad_')).length,
+        bestScore: ev.map((e) => e.score ?? 0).fold(0, max),
+      );
+    }
+    return out;
+  }
 
   bool _isToday(DateTime? t) =>
       t != null && t.year == now.year && t.month == now.month && t.day == now.day;
 
-  Set<String> get devices => events.map((e) => e.deviceId).toSet();
+  Set<String> get devices =>
+      events.map((e) => '${e.app}|${e.deviceId}').toSet();
   int get totalPlayers => devices.length;
   int get playersToday => events
       .where((e) => _isToday(e.time))
-      .map((e) => e.deviceId)
+      .map((e) => '${e.app}|${e.deviceId}')
       .toSet()
       .length;
   int get newPlayersToday => events
       .where((e) => e.type == 'install' && _isToday(e.time))
-      .map((e) => e.deviceId)
+      .map((e) => '${e.app}|${e.deviceId}')
       .toSet()
       .length;
   int get activeNow => events
       .where((e) =>
           e.time != null && now.difference(e.time!).inMinutes.abs() <= 5)
-      .map((e) => e.deviceId)
+      .map((e) => '${e.app}|${e.deviceId}')
       .toSet()
       .length;
   int get installs => totalPlayers; // clean data: every player installed
@@ -260,7 +310,7 @@ class DashboardStats {
             .length,
         players: events
             .where((e) => sameDay(e.time))
-            .map((e) => e.deviceId)
+            .map((e) => '${e.app}|${e.deviceId}')
             .toSet()
             .length,
       );
@@ -270,14 +320,15 @@ class DashboardStats {
   List<PlayerRow> get players {
     final byDevice = <String, List<GameEvent>>{};
     for (final e in events) {
-      byDevice.putIfAbsent(e.deviceId, () => []).add(e);
+      byDevice.putIfAbsent('${e.app}|${e.deviceId}', () => []).add(e);
     }
     final rows = byDevice.entries.map((entry) {
       final list = entry.value; // newest first
       final install = list.lastWhere((e) => e.type == 'install',
           orElse: () => list.last);
       return PlayerRow(
-        deviceId: entry.key,
+        app: list.first.app,
+        deviceId: list.first.deviceId,
         appVersion: list.first.appVersion,
         osVersion: list.first.osVersion,
         sessions: list.where((e) => e.type == 'game_start').length,

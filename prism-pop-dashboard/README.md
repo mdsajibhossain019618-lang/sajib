@@ -1,18 +1,21 @@
-# Prism Pop Dashboard
+# My Games Dashboard (multi-app)
 
-Owner dashboard app (Flutter, Android, package
-`com.sajib.prism_pop_dashboard`). Reads live player events from the
-game's Firebase project, Firestore collection `prism_pop_events`
-(the game `com.sajib.prism_pop` writes install, app_open, game_start,
-game_end, level_up, spin_win and ad events there).
+ONE owner dashboard for every app (Flutter, Android, package
+`com.sajib.prism_pop_dashboard`, installs over the old Prism Pop
+Dashboard). Prism Pop, Snake Escape and future apps all write events
+tagged with an `app` field to the shared Firestore collection
+`prism_pop_events` in the existing Firebase project; older Prism Pop
+events without the field count as prism_pop. New apps appear in the
+app selector automatically.
 
-Shows: players now / today / total, installs (phones with the app),
-game sessions, ad views by type, best score/level, per-player list
-(device, app version, OS, sessions, best score, last seen), recent
-events and a 14-day activity chart. Auto-refreshes every 30 seconds;
-pull the refresh button for an immediate update. No demo data.
+- App selector: Sob App / Prism Pop / Snake Escape / future apps
+- Overview: players now/today/total, installs, sessions, ad views,
+  best score/level, per-app panel, ad breakdown, 14-day chart
+- Players: search (ID/app/phone/version), active + version filters,
+  sort, pagination, per-player activity timeline
+- Events: type filter, search, pagination. Clean data only (install
+  first). Auto-refresh 60s. No demo data.
 
-`assets/firebase_config.json` (project id + client api key, same file
-as the game) is not in GitHub; recreate it locally before building.
+`assets/firebase_config.json` is not in GitHub; recreate locally.
 
 Build: flutter build apk --release --target-platform android-arm64

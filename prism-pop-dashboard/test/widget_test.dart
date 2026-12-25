@@ -89,6 +89,7 @@ void main() {
   test('filterPlayers searches, filters and sorts for thousands', () {
     PlayerRow row(String id, int score, int sessions, DateTime last) =>
         PlayerRow(
+          app: 'prism_pop',
           deviceId: id,
           appVersion: '1.0.4',
           osVersion: 'Android 15',
@@ -113,5 +114,39 @@ void main() {
         filterPlayers(players, sort: PlayerSort.bestScore).first.deviceId,
         'bbbb2222');
     expect(filterPlayers(players, appVersion: '9.9.9'), isEmpty);
+  });
+
+  test('multi-app: one dashboard, per-app filter and summary', () {
+    final now = DateTime(2026, 12, 25, 12);
+    GameEvent ev(String type, String device, String? app,
+            [Map<String, Object?> extra = const {}]) =>
+        GameEvent({
+          'type': type,
+          'deviceId': device,
+          if (app != null) 'app': app,
+          'clientTime': now.toUtc().toIso8601String(),
+          ...extra,
+        });
+    final raw = [
+      ev('install', 'same-phone', null), // old Prism Pop, no app field
+      ev('game_start', 'same-phone', null),
+      ev('install', 'same-phone', 'snake_escape'),
+      ev('game_start', 'same-phone', 'snake_escape'),
+      ev('ad_rewarded', 'same-phone', 'snake_escape'),
+      ev('game_end', 'same-phone', 'snake_escape',
+          {'score': 900, 'level': 4, 'seconds': 80}),
+    ];
+    final all = DashboardStats(raw, now: now);
+    expect(all.apps, ['prism_pop', 'snake_escape']);
+    expect(all.totalPlayers, 2); // same phone, two apps = two installs
+    expect(all.perApp['snake_escape']!.players, 1);
+    expect(all.perApp['snake_escape']!.adViews, 1);
+    expect(all.perApp['prism_pop']!.sessions, 1);
+    final snake = DashboardStats(raw, now: now, appFilter: 'snake_escape');
+    expect(snake.totalPlayers, 1);
+    expect(snake.bestScore, 900);
+    expect(snake.players.single.appLabel, 'Snake Escape');
+    expect(
+        filterPlayers(all.players, app: 'prism_pop').single.app, 'prism_pop');
   });
 }

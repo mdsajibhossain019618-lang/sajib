@@ -29,7 +29,7 @@ class DashboardApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Prism Pop Dashboard',
+      title: 'My Games Dashboard',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         useMaterial3: true,
@@ -113,7 +113,11 @@ class DashboardPage extends StatefulWidget {
 }
 
 class _DashboardPageState extends State<DashboardPage> {
-  DashboardStats? _stats;
+  List<GameEvent>? _rawEvents;
+  String? _appFilter; // null = sob app ek sathe
+  DashboardStats? get _stats => _rawEvents == null
+      ? null
+      : DashboardStats(_rawEvents!, appFilter: _appFilter);
   bool _hitLimit = false;
   String? _error;
   bool _loading = true;
@@ -139,7 +143,7 @@ class _DashboardPageState extends State<DashboardPage> {
       final result = await fetchEvents();
       if (!mounted) return;
       setState(() {
-        _stats = DashboardStats(result.events);
+        _rawEvents = result.events;
         _hitLimit = result.hitLimit;
         _error = null;
         _loading = false;
@@ -169,6 +173,7 @@ class _DashboardPageState extends State<DashboardPage> {
         child: SafeArea(
           child: Column(children: [
             _header(),
+            if (stats != null) _appSelector(stats),
             if (_error != null)
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
@@ -241,6 +246,47 @@ class _DashboardPageState extends State<DashboardPage> {
     );
   }
 
+  Widget _appSelector(DashboardStats stats) {
+    final apps = stats.apps;
+    return SizedBox(
+      height: 48,
+      child: ListView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.fromLTRB(16, 6, 16, 2),
+        children: [
+          _appChip('🎮 Sob App', null),
+          for (final app in apps)
+            _appChip(
+                app == 'snake_escape'
+                    ? '🐍 Snake Escape'
+                    : app == 'prism_pop'
+                        ? '🧩 Prism Pop'
+                        : '🎮 ${appLabelOf(app)}',
+                app),
+        ],
+      ),
+    );
+  }
+
+  Widget _appChip(String label, String? app) {
+    final selected = _appFilter == app;
+    return Padding(
+      padding: const EdgeInsets.only(right: 8),
+      child: ChoiceChip(
+        label: Text(label),
+        selected: selected,
+        onSelected: (_) => setState(() => _appFilter = app),
+        labelStyle: TextStyle(
+            color: selected ? Colors.white : Colors.white70,
+            fontWeight: FontWeight.w800),
+        selectedColor: const Color(0xFF22C55E),
+        backgroundColor: Colors.white.withOpacity(0.08),
+        side: BorderSide.none,
+        showCheckmark: false,
+      ),
+    );
+  }
+
   Widget _header() {
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 12, 8, 4),
@@ -253,14 +299,14 @@ class _DashboardPageState extends State<DashboardPage> {
             gradient: const LinearGradient(
                 colors: [Color(0xFFFF5C5C), Color(0xFFAA64FF)]),
           ),
-          child: const Icon(Icons.grid_view_rounded, color: Colors.white),
+          child: const Icon(Icons.sports_esports, color: Colors.white),
         ),
         const SizedBox(width: 10),
         Expanded(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Text('Prism Pop Dashboard',
+              const Text('My Games Dashboard',
                   style: TextStyle(
                       color: Colors.white,
                       fontSize: 19,
@@ -466,6 +512,39 @@ class _OverviewTab extends StatelessWidget {
               _kpi('Best score (L${s.bestLevel})', s.bestScore,
                   const Color(0xFF6C4CF1), Icons.emoji_events, 7),
             ],
+          ),
+          _section('App onujayi (sob app ek dashboard-e)', 8),
+          _panel(
+            Column(children: [
+              for (final entry in s.perApp.entries) ...[
+                Row(children: [
+                  Text(
+                      entry.key == 'snake_escape'
+                          ? '🐍'
+                          : entry.key == 'prism_pop'
+                              ? '🧩'
+                              : '🎮',
+                      style: const TextStyle(fontSize: 20)),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(appLabelOf(entry.key),
+                        style: const TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.w900)),
+                  ),
+                  Text('${entry.value.players} player',
+                      style: const TextStyle(
+                          color: Colors.white, fontWeight: FontWeight.w800)),
+                ]),
+                _infoRow('Session / Ad view / Best score',
+                    '${entry.value.sessions} / ${entry.value.adViews} / ${entry.value.bestScore}'),
+                const Divider(color: Colors.white12, height: 18),
+              ],
+              if (s.perApp.isEmpty)
+                const Text('Data nai',
+                    style: TextStyle(color: Colors.white54)),
+            ]),
+            9,
           ),
           _section('Ad view breakdown', 8),
           _panel(
@@ -793,7 +872,7 @@ class _PlayerTile extends StatelessWidget {
                   radius: 5, backgroundColor: Color(0xFF46D26E)),
             ),
         ]),
-        title: Text('Player ${p.shortId}',
+        title: Text('${p.appLabel} - Player ${p.shortId}',
             style: const TextStyle(
                 color: Colors.white, fontWeight: FontWeight.w800)),
         subtitle: Text(
@@ -849,7 +928,7 @@ class _PlayerDetailState extends State<_PlayerDetail> {
           const SizedBox(height: 4),
           Text(
             'Install: ${fmtTime(p.firstSeen)} - Shesh khela: ${fmtTime(p.lastSeen)}\n'
-            'App v${p.appVersion} - ${p.osVersion}',
+            '${p.appLabel} v${p.appVersion} - ${p.osVersion}',
             style: const TextStyle(color: Colors.white60, fontSize: 13),
           ),
           const SizedBox(height: 14),
@@ -927,7 +1006,8 @@ class _EventsTabState extends State<_EventsTab> {
     final filtered = widget.stats.events.where((e) {
       if (_type != null && e.type != _type) return false;
       if (_query.isNotEmpty &&
-          !e.deviceId.toLowerCase().contains(_query.toLowerCase())) {
+          !e.deviceId.toLowerCase().contains(_query.toLowerCase()) &&
+          !e.appLabel.toLowerCase().contains(_query.toLowerCase())) {
         return false;
       }
       return true;
@@ -1070,7 +1150,7 @@ class _EventTile extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text('$label - ${event.shortId}',
+              Text('$label - ${event.appLabel} - ${event.shortId}',
                   style: const TextStyle(
                       color: Colors.white, fontWeight: FontWeight.w700)),
               if (extra.isNotEmpty)

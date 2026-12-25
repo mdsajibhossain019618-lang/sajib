@@ -1,0 +1,32 @@
+name: snake_escape
+description: "Snake Escape - tangled snake puzzle with Firebase backend events and AdMob test ads."
+publish_to: "none"
+version: 1.0.0+1
+
+environment:
+  sdk: ">=3.3.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+  # Local best score, settings, anonymous device id and offline event queue.
+  shared_preferences: 2.3.2
+  # AdMob banner, interstitial and rewarded ads (Google test units for now).
+  google_mobile_ads: 5.1.0
+  # Firebase backend: existing project, events for the owner dashboard.
+  firebase_core: 3.6.0
+  cloud_firestore: 5.4.4
+  # Background music and sound effects.
+  just_audio: 0.9.46
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^4.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/audio/
+    - assets/firebase_config.json
