@@ -1,7 +1,7 @@
 name: mahjong_bloom
 description: "Mahjong Bloom - premium garden mahjong pair-matching game with Firebase backend events and AdMob test ads."
 publish_to: "none"
-version: 1.0.0+1
+version: 1.0.1+2
 
 environment:
   sdk: ">=3.3.0 <4.0.0"
@@ -33,3 +33,4 @@ flutter:
     - assets/logo.png
     - assets/icon.png
     - assets/firebase_config.json
+    - assets/more_games/
