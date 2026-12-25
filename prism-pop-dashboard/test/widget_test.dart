@@ -137,7 +137,7 @@ void main() {
           {'score': 900, 'level': 4, 'seconds': 80}),
     ];
     final all = DashboardStats(raw, now: now);
-    expect(all.apps, ['prism_pop', 'snake_escape']);
+    expect(all.apps.length, 52); expect(all.apps.first, 'prism_pop');
     expect(all.totalPlayers, 2); // same phone, two apps = two installs
     expect(all.perApp['snake_escape']!.players, 1);
     expect(all.perApp['snake_escape']!.adViews, 1);
@@ -148,5 +148,22 @@ void main() {
     expect(snake.players.single.appLabel, 'Snake Escape');
     expect(
         filterPlayers(all.players, app: 'prism_pop').single.app, 'prism_pop');
+  });
+
+  test('catalog: 52 apps logo+name, zero before install, data after', () {
+    expect(kAppCatalog.length, 52);
+    expect(kAppCatalog.map((a) => a.tag).toSet().length, 52);
+    expect(appInfoOf('mahjong_bloom')!.logo, contains('mahjong-bloom.png'));
+    final empty = DashboardStats([]);
+    expect(empty.apps.length, 52);
+    expect(empty.playersOf('mahjong_bloom'), 0);
+    final t = DateTime.utc(2026, 12, 25, 10).toIso8601String();
+    final stats = DashboardStats([
+      GameEvent({'type': 'install', 'app': 'mahjong_bloom', 'deviceId': 'd1', 'clientTime': t}),
+      GameEvent({'type': 'game_end', 'app': 'mahjong_bloom', 'deviceId': 'd1', 'score': 4050, 'level': 11, 'clientTime': t}),
+    ]);
+    expect(stats.playersOf('mahjong_bloom'), 1);
+    expect(renderTemplate('{game} {score} L{level}', stats.players.first),
+        'Mahjong Bloom 4050 L11');
   });
 }

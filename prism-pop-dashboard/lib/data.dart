@@ -21,13 +21,10 @@ import 'package:flutter/services.dart';
 
 const int kEventLimit = 5000;
 
-const Map<String, String> kAppLabels = {
-  'prism_pop': 'Prism Pop',
-  'snake_escape': 'Snake Escape',
-};
+const Map<String, String> kAppLabels = {}; // catalog below is source
 
 String appLabelOf(String app) =>
-    kAppLabels[app] ??
+    appInfoOf(app)?.name ??
     app.split('_').map((w) => w.isEmpty ? w : '${w[0].toUpperCase()}${w.substring(1)}').join(' ');
 
 class GameEvent {
@@ -220,9 +217,14 @@ class DashboardStats {
 
   /// Every app seen in the data (future apps appear automatically).
   List<String> get apps {
-    final seen = allEvents.map((e) => e.app).toSet().toList()..sort();
-    return seen;
+    final seen = allEvents.map((e) => e.app).toSet();
+    return [
+      for (final a in kAppCatalog) a.tag,
+      ...seen.where((t) => appInfoOf(t) == null),
+    ];
   }
+  int playersOf(String app) => allEvents
+      .where((e) => e.app == app).map((e) => e.deviceId).toSet().length;
 
   /// Per-app headline numbers for the overview panel.
   Map<String, ({int players, int sessions, int adViews, int bestScore})>
@@ -414,4 +416,100 @@ Future<FetchResult> fetchEvents() async {
   } finally {
     client.close();
   }
+}
+
+class AppInfo {
+  const AppInfo(this.tag, this.name, this.packageId, this.logo);
+  final String tag; final String name; final String packageId; final String logo;
+}
+
+/// All 52 apps always in dashboard (logo+name), data 0 until install event.
+const List<AppInfo> kAppCatalog = [
+  AppInfo('prism_pop', 'Prism Pop', 'com.sajib.prism_pop', 'assets/logos/prism-pop.png'),
+  AppInfo('snake_escape', 'Snake Escape', 'com.sajib.snake_escape', 'assets/logos/snake-escape.png'),
+  AppInfo('mahjong_bloom', 'Mahjong Bloom', 'com.sajib.mahjong_bloom', 'assets/logos/mahjong-bloom.png'),
+  AppInfo('pixel_reef', 'Pixel Reef', 'com.sajib.pixel_reef', 'assets/logos/pixel-reef.png'),
+  AppInfo('bubble_bakery', 'Bubble Bakery', 'com.sajib.bubble_bakery', 'assets/logos/bubble-bakery.png'),
+  AppInfo('neon_traffic_sort', 'Neon Traffic Sort', 'com.sajib.neon_traffic_sort', 'assets/logos/neon-traffic-sort.png'),
+  AppInfo('gem_garden_merge', 'Gem Garden Merge', 'com.sajib.gem_garden_merge', 'assets/logos/gem-garden-merge.png'),
+  AppInfo('lantern_river', 'Lantern River', 'com.sajib.lantern_river', 'assets/logos/lantern-river.png'),
+  AppInfo('candy_conveyor', 'Candy Conveyor', 'com.sajib.candy_conveyor', 'assets/logos/candy-conveyor.png'),
+  AppInfo('pyramid_pairs', 'Pyramid Pairs', 'com.sajib.pyramid_pairs', 'assets/logos/pyramid-pairs.png'),
+  AppInfo('bubble_reef_rescue', 'Bubble Reef Rescue', 'com.sajib.bubble_reef_rescue', 'assets/logos/bubble-reef-rescue.png'),
+  AppInfo('clockwork_keys', 'Clockwork Keys', 'com.sajib.clockwork_keys', 'assets/logos/clockwork-keys.png'),
+  AppInfo('fruit_slice_stand', 'Fruit Slice Stand', 'com.sajib.fruit_slice_stand', 'assets/logos/fruit-slice-stand.png'),
+  AppInfo('ice_cream_stack', 'Ice Cream Stack', 'com.sajib.ice_cream_stack', 'assets/logos/ice-cream-stack.png'),
+  AppInfo('starlight_sudoku', 'Starlight Sudoku', 'com.sajib.starlight_sudoku', 'assets/logos/starlight-sudoku.png'),
+  AppInfo('garden_hose_puzzle', 'Garden Hose Puzzle', 'com.sajib.garden_hose_puzzle', 'assets/logos/garden-hose-puzzle.png'),
+  AppInfo('robot_repair_sort', 'Robot Repair Sort', 'com.sajib.robot_repair_sort', 'assets/logos/robot-repair-sort.png'),
+  AppInfo('pearl_dive', 'Pearl Dive', 'com.sajib.pearl_dive', 'assets/logos/pearl-dive.png'),
+  AppInfo('pizza_topping_rush', 'Pizza Topping Rush', 'com.sajib.pizza_topping_rush', 'assets/logos/pizza-topping-rush.png'),
+  AppInfo('crystal_cave_match', 'Crystal Cave Match', 'com.sajib.crystal_cave_match', 'assets/logos/crystal-cave-match.png'),
+  AppInfo('paper_plane_post', 'Paper Plane Post', 'com.sajib.paper_plane_post', 'assets/logos/paper-plane-post.png'),
+  AppInfo('bamboo_panda_merge', 'Bamboo Panda Merge', 'com.sajib.bamboo_panda_merge', 'assets/logos/bamboo-panda-merge.png'),
+  AppInfo('treasure_map_tiles', 'Treasure Map Tiles', 'com.sajib.treasure_map_tiles', 'assets/logos/treasure-map-tiles.png'),
+  AppInfo('neon_brick_breaker', 'Neon Brick Breaker', 'com.sajib.neon_brick_breaker', 'assets/logos/neon-brick-breaker.png'),
+  AppInfo('tea_house_sort', 'Tea House Sort', 'com.sajib.tea_house_sort', 'assets/logos/tea-house-sort.png'),
+  AppInfo('firefly_forest', 'Firefly Forest', 'com.sajib.firefly_forest', 'assets/logos/firefly-forest.png'),
+  AppInfo('burger_tower', 'Burger Tower', 'com.sajib.burger_tower', 'assets/logos/burger-tower.png'),
+  AppInfo('snow_globe_shake', 'Snow Globe Shake', 'com.sajib.snow_globe_shake', 'assets/logos/snow-globe-shake.png'),
+  AppInfo('kite_festival', 'Kite Festival', 'com.sajib.kite_festival', 'assets/logos/kite-festival.png'),
+  AppInfo('aquarium_builder', 'Aquarium Builder', 'com.sajib.aquarium_builder', 'assets/logos/aquarium-builder.png'),
+  AppInfo('honeycomb_harvest', 'Honeycomb Harvest', 'com.sajib.honeycomb_harvest', 'assets/logos/honeycomb-harvest.png'),
+  AppInfo('metro_line_puzzle', 'Metro Line Puzzle', 'com.sajib.metro_line_puzzle', 'assets/logos/metro-line-puzzle.png'),
+  AppInfo('cupcake_match', 'Cupcake Match', 'com.sajib.cupcake_match', 'assets/logos/cupcake-match.png'),
+  AppInfo('volcano_gem_drop', 'Volcano Gem Drop', 'com.sajib.volcano_gem_drop', 'assets/logos/volcano-gem-drop.png'),
+  AppInfo('origami_birds', 'Origami Birds', 'com.sajib.origami_birds', 'assets/logos/origami-birds.png'),
+  AppInfo('farm_harvest_sort', 'Farm Harvest Sort', 'com.sajib.farm_harvest_sort', 'assets/logos/farm-harvest-sort.png'),
+  AppInfo('moon_bakery_merge', 'Moon Bakery Merge', 'com.sajib.moon_bakery_merge', 'assets/logos/moon-bakery-merge.png'),
+  AppInfo('bubble_tea_sort', 'Bubble Tea Sort', 'com.sajib.bubble_tea_sort', 'assets/logos/bubble-tea-sort.png'),
+  AppInfo('castle_brick_sort', 'Castle Brick Sort', 'com.sajib.castle_brick_sort', 'assets/logos/castle-brick-sort.png'),
+  AppInfo('rainy_day_puddles', 'Rainy Day Puddles', 'com.sajib.rainy_day_puddles', 'assets/logos/rainy-day-puddles.png'),
+  AppInfo('safari_photo_snap', 'Safari Photo Snap', 'com.sajib.safari_photo_snap', 'assets/logos/safari-photo-snap.png'),
+  AppInfo('sushi_train', 'Sushi Train', 'com.sajib.sushi_train', 'assets/logos/sushi-train.png'),
+  AppInfo('aurora_tiles', 'Aurora Tiles', 'com.sajib.aurora_tiles', 'assets/logos/aurora-tiles.png'),
+  AppInfo('toy_train_sort', 'Toy Train Sort', 'com.sajib.toy_train_sort', 'assets/logos/toy-train-sort.png'),
+  AppInfo('rose_garden_pairs', 'Rose Garden Pairs', 'com.sajib.rose_garden_pairs', 'assets/logos/rose-garden-pairs.png'),
+  AppInfo('space_cargo_sort', 'Space Cargo Sort', 'com.sajib.space_cargo_sort', 'assets/logos/space-cargo-sort.png'),
+  AppInfo('lemonade_stand_merge', 'Lemonade Stand Merge', 'com.sajib.lemonade_stand_merge', 'assets/logos/lemonade-stand-merge.png'),
+  AppInfo('ink_brush_stroke', 'Ink Brush Stroke', 'com.sajib.ink_brush_stroke', 'assets/logos/ink-brush-stroke.png'),
+  AppInfo('coral_castle_match', 'Coral Castle Match', 'com.sajib.coral_castle_match', 'assets/logos/coral-castle-match.png'),
+  AppInfo('hot_air_balloon_pop', 'Hot Air Balloon Pop', 'com.sajib.hot_air_balloon_pop', 'assets/logos/hot-air-balloon-pop.png'),
+  AppInfo('chocolate_factory_sort', 'Chocolate Factory Sort', 'com.sajib.chocolate_factory_sort', 'assets/logos/chocolate-factory-sort.png'),
+  AppInfo('firework_finale', 'Firework Finale', 'com.sajib.firework_finale', 'assets/logos/firework-finale.png'),
+];
+AppInfo? appInfoOf(String tag) {
+  for (final a in kAppCatalog) { if (a.tag == tag) return a; }
+  return null;
+}
+String renderTemplate(String t, PlayerRow p) => t
+    .replaceAll('{name}', 'Player ${p.shortId}')
+    .replaceAll('{score}', '${p.bestScore}')
+    .replaceAll('{level}', '${p.bestLevel}')
+    .replaceAll('{game}', p.appLabel);
+
+/// Queue a push / more-games write in Firestore. Returns status text;
+/// rules may deny (403) until owner rules/backend are set up.
+Future<String> firestoreCreate(String collection, Map<String, Object?> fields) async {
+  final raw = await rootBundle.loadString('assets/firebase_config.json');
+  final cfg = jsonDecode(raw) as Map<String, dynamic>;
+  Map<String, Object?> wrap(Object? v) => v is int
+      ? {'integerValue': '$v'}
+      : v is bool ? {'booleanValue': v} : {'stringValue': '$v'};
+  final client = HttpClient();
+  try {
+    final uri = Uri.https('firestore.googleapis.com',
+        '/v1/projects/${cfg['projectId']}/databases/(default)/documents/$collection',
+        {'key': cfg['apiKey'] as String});
+    final req = await client.postUrl(uri);
+    req.headers.contentType = ContentType.json;
+    req.write(jsonEncode({'fields': {for (final e in fields.entries) e.key: wrap(e.value)}}));
+    final res = await req.close().timeout(const Duration(seconds: 20));
+    await res.transform(utf8.decoder).join();
+    return res.statusCode == 200
+        ? 'Firebase-e save hoyeche'
+        : 'Firebase rules-e atke geche (${res.statusCode}) - rules/backend lagbe';
+  } catch (_) {
+    return 'Internet-e pathano jay ni';
+  } finally { client.close(); }
 }

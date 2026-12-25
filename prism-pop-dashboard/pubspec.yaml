@@ -1,7 +1,7 @@
 name: prism_pop_dashboard
 description: "My Games owner dashboard - one dashboard for every app (Prism Pop, Snake Escape, future apps), live Firebase analytics."
 publish_to: "none"
-version: 1.2.0+3
+version: 1.3.0+4
 
 environment:
   sdk: ">=3.3.0 <4.0.0"
@@ -20,3 +20,4 @@ flutter:
   uses-material-design: true
   assets:
     - assets/firebase_config.json
+    - assets/logos/
