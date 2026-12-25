@@ -2,6 +2,7 @@
 
 Colorful block puzzle game (Flutter, Android).
 
+- v1.0.7: home Medal/Coins/Settings, daily victories+reward, bottom other-games strip, logo gloss fix, no dashboard button in app.
 - v1.0.6: premium home (big glossy PRISM POP logo) -> Adventure
   (level journey: pop the target lines to finish the level, progress
   saved, +50 points bonus) or Classic (original endless) -> end

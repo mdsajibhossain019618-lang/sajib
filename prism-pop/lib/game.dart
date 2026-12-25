@@ -268,6 +268,17 @@ bool trayIsPlayable(List<List<int?>> board, List<Piece?> tray) {
   return search(board, pieces);
 }
 
+String dayKey(DateTime d) =>
+    '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+
+/// Daily-victory streak after a win today: yesterday's streak grows,
+/// a gap resets to 1, a second win today keeps the streak.
+int nextDailyStreak(String lastWin, int streak, DateTime today) {
+  if (lastWin == dayKey(today)) return streak < 1 ? 1 : streak;
+  final yesterday = today.subtract(const Duration(days: 1));
+  return lastWin == dayKey(yesterday) ? streak + 1 : 1;
+}
+
 class GamePage extends StatefulWidget {
   const GamePage({super.key});
   @override
@@ -313,6 +324,9 @@ class _GamePageState extends State<GamePage>
   String _moreGamesQuery = '';
   bool _inForeground = true;
   int _adventureLevel = 1; // persisted journey progress
+  int _dailyStreak = 0; // consecutive daily victories
+  String _dailyLastWin = ''; // yyyy-mm-dd of last adventure win
+  String _dailyRewardClaimed = ''; // yyyy-mm-dd reward claimed
   bool _adventureWon = false; // end screen shows Level Complete
   bool _ending = false; // game-over already triggered; don't fire twice
   DateTime? _gameStart;
@@ -406,6 +420,9 @@ class _GamePageState extends State<GamePage>
       _best = prefs.getInt('best') ?? 0;
       _points = prefs.getInt('points') ?? 0;
       _adventureLevel = prefs.getInt('adventure_level') ?? 1;
+      _dailyStreak = prefs.getInt('daily_streak') ?? 0;
+      _dailyLastWin = prefs.getString('daily_last_win') ?? '';
+      _dailyRewardClaimed = prefs.getString('daily_reward_claimed') ?? '';
       _musicOn = prefs.getBool('music') ?? true;
       _soundOn = prefs.getBool('sound') ?? true;
     });
@@ -422,6 +439,9 @@ class _GamePageState extends State<GamePage>
     await prefs.setInt('best', _best);
     await prefs.setInt('points', _points);
     await prefs.setInt('adventure_level', _adventureLevel);
+    await prefs.setInt('daily_streak', _dailyStreak);
+    await prefs.setString('daily_last_win', _dailyLastWin);
+    await prefs.setString('daily_reward_claimed', _dailyRewardClaimed);
     await prefs.setBool('music', _musicOn);
     await prefs.setBool('sound', _soundOn);
   }
@@ -536,6 +556,8 @@ class _GamePageState extends State<GamePage>
     _ending = true;
     final finished = _adventureLevel;
     _points += 50;
+    _dailyStreak = nextDailyStreak(_dailyLastWin, _dailyStreak, DateTime.now());
+    _dailyLastWin = dayKey(DateTime.now());
     _adventureLevel++;
     _adventureWon = true;
     _savePrefs();
@@ -1358,19 +1380,6 @@ class _GamePageState extends State<GamePage>
                         offset: Offset(0, 6)),
                   ])),
         ),
-        // Gloss shine dot.
-        Positioned(
-          left: size * 0.16,
-          top: size * 0.10,
-          child: Container(
-            width: size * 0.20,
-            height: size * 0.12,
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(size),
-              color: Colors.white.withOpacity(0.75),
-            ),
-          ),
-        ),
       ]),
     );
   }
@@ -1699,6 +1708,157 @@ class _GamePageState extends State<GamePage>
     );
   }
 
+
+  int get _medalCount =>
+      (_adventureLevel - 1) + (_best ~/ 1000) + _dailyStreak;
+  bool get _dailyRewardReady => _dailyRewardClaimed != dayKey(DateTime.now());
+
+  void _claimDailyReward() {
+    if (!_dailyRewardReady) {
+      _toast('Aajker daily reward neya hoyeche — kal abar asun');
+      return;
+    }
+    setState(() {
+      _points += 50;
+      _dailyRewardClaimed = dayKey(DateTime.now());
+    });
+    _savePrefs();
+    _playSfx('levelup');
+    Backend.instance.log('daily_reward', {'points': 50, 'balance': _points});
+    _toast('Daily reward: +50 coins!');
+  }
+
+  void _openMedals() {
+    _playSfx('click');
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+        title: const Row(children: [
+          Icon(Icons.military_tech, color: Color(0xFFFFAA28), size: 32),
+          SizedBox(width: 8),
+          Text('Medal', style: TextStyle(fontWeight: FontWeight.w900)),
+        ]),
+        content: Column(mainAxisSize: MainAxisSize.min, children: [
+          _medalRow(Icons.map, 'Adventure levels complete',
+              '${_adventureLevel - 1}'),
+          _medalRow(Icons.emoji_events, 'Best score medal', '${_best ~/ 1000}'),
+          _medalRow(Icons.local_fire_department, 'Daily victory streak',
+              'x$_dailyStreak'),
+          const Divider(),
+          _medalRow(Icons.star, 'Total medals', '$_medalCount'),
+        ]),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx), child: const Text('OK')),
+        ],
+      ),
+    );
+  }
+
+  Widget _medalRow(IconData icon, String label, String value) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: Row(children: [
+        Icon(icon, color: const Color(0xFF2A3F8F)),
+        const SizedBox(width: 10),
+        Expanded(child: Text(label, style: const TextStyle(fontWeight: FontWeight.w700))),
+        Text(value, style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 17)),
+      ]),
+    );
+  }
+
+  void _openSettings() {
+    _playSfx('click');
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setLocal) => AlertDialog(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+          title: const Row(children: [
+            Icon(Icons.settings, color: Color(0xFF2A3F8F), size: 30),
+            SizedBox(width: 8),
+            Text('Settings', style: TextStyle(fontWeight: FontWeight.w900)),
+          ]),
+          content: Column(mainAxisSize: MainAxisSize.min, children: [
+            SwitchListTile(
+              secondary: const Icon(Icons.music_note),
+              title: const Text('Music'),
+              value: _musicOn,
+              onChanged: (_) { _toggleMusic(); setLocal(() {}); },
+            ),
+            SwitchListTile(
+              secondary: const Icon(Icons.volume_up),
+              title: const Text('Sound'),
+              value: _soundOn,
+              onChanged: (_) { _toggleSound(); setLocal(() {}); },
+            ),
+            const Padding(
+              padding: EdgeInsets.only(top: 8),
+              child: Text('Drag blocks, complete lines, pop! Bomb clears 5 cells.',
+                  textAlign: TextAlign.center),
+            ),
+          ]),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx), child: const Text('OK')),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // Round golden top button with label + red dot (Medal / Spin style).
+  Widget _topRoundButton(IconData icon, String label, VoidCallback onTap,
+      {bool dot = false}) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Column(mainAxisSize: MainAxisSize.min, children: [
+        Stack(clipBehavior: Clip.none, children: [
+          Container(
+            padding: const EdgeInsets.all(9),
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              gradient: const LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [Color(0xFFFFE97A), Color(0xFFFF8A28)],
+              ),
+              border: Border.all(color: Colors.white, width: 2),
+              boxShadow: [
+                BoxShadow(
+                    color: const Color(0xFFFFAA28).withOpacity(0.7),
+                    blurRadius: 14,
+                    offset: const Offset(0, 4)),
+              ],
+            ),
+            child: Icon(icon, size: 26, color: Colors.white),
+          ),
+          if (dot)
+            Positioned(
+              right: -2,
+              top: -2,
+              child: Container(
+                width: 13,
+                height: 13,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: const Color(0xFFFF5C5C),
+                  border: Border.all(color: Colors.white, width: 1.6),
+                ),
+              ),
+            ),
+        ]),
+        const SizedBox(height: 2),
+        Text(label,
+            style: const TextStyle(
+                color: Colors.white,
+                fontSize: 13,
+                fontWeight: FontWeight.w900)),
+      ]),
+    );
+  }
+
   Widget _homeScreen() {
     return Container(
       // Bright blue home backdrop, premium and clean; the game screen
@@ -1719,60 +1879,24 @@ class _GamePageState extends State<GamePage>
               child: Column(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  // Top row: best/points pills + golden Spin medal.
-                  Row(children: [
+                  // Top row: Best + Coins pills, Medal, Spin, Settings.
+                  FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Row(children: [
                     _homePill(Icons.emoji_events, 'Best', '$_best',
                         const Color(0xFFFFDC3C)),
-                    const Spacer(),
-                    GestureDetector(
-                      onTap: _openSpin,
-                      child: Column(mainAxisSize: MainAxisSize.min, children: [
-                        Stack(clipBehavior: Clip.none, children: [
-                          Container(
-                            padding: const EdgeInsets.all(9),
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              gradient: const LinearGradient(
-                                begin: Alignment.topLeft,
-                                end: Alignment.bottomRight,
-                                colors: [Color(0xFFFFE97A), Color(0xFFFF8A28)],
-                              ),
-                              border: Border.all(color: Colors.white, width: 2),
-                              boxShadow: [
-                                BoxShadow(
-                                    color: const Color(0xFFFFAA28)
-                                        .withOpacity(0.7),
-                                    blurRadius: 14,
-                                    offset: const Offset(0, 4)),
-                              ],
-                            ),
-                            child: const Icon(Icons.casino,
-                                size: 26, color: Colors.white),
-                          ),
-                          Positioned(
-                            right: -2,
-                            top: -2,
-                            child: Container(
-                              width: 13,
-                              height: 13,
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                color: const Color(0xFFFF5C5C),
-                                border:
-                                    Border.all(color: Colors.white, width: 1.6),
-                              ),
-                            ),
-                          ),
-                        ]),
-                        const SizedBox(height: 2),
-                        const Text('Spin',
-                            style: TextStyle(
-                                color: Colors.white,
-                                fontSize: 13,
-                                fontWeight: FontWeight.w900)),
-                      ]),
-                    ),
-                  ]),
+                    const SizedBox(width: 8),
+                    _homePill(Icons.monetization_on, 'Coins', '$_points',
+                        const Color(0xFFFFB020)),
+                    const SizedBox(width: 18),
+                    _topRoundButton(Icons.military_tech, 'Medal', _openMedals,
+                        dot: _dailyRewardReady),
+                    const SizedBox(width: 10),
+                    _topRoundButton(Icons.casino, 'Spin', _openSpin, dot: true),
+                    const SizedBox(width: 10),
+                    _topRoundButton(Icons.settings, 'Settings', _openSettings),
+                    ]),
+                  ),
                   const SizedBox(height: 10),
                   _prismLogo(),
                   const SizedBox(height: 16),
@@ -1878,6 +2002,107 @@ class _GamePageState extends State<GamePage>
                     _homeToggle(_soundOn ? Icons.volume_up : Icons.volume_off,
                         'Sound', _soundOn, _toggleSound),
                   ]),
+                  const SizedBox(height: 16),
+                  // Daily victories + daily reward card.
+                  Container(
+                    width: double.infinity,
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(18),
+                      boxShadow: [
+                        BoxShadow(
+                            color: Colors.black.withOpacity(0.30),
+                            blurRadius: 14,
+                            offset: const Offset(0, 6)),
+                      ],
+                    ),
+                    child: Column(children: [
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.symmetric(vertical: 7),
+                        decoration: const BoxDecoration(
+                          color: Color(0xFFB9C8F5),
+                          borderRadius:
+                              BorderRadius.vertical(top: Radius.circular(18)),
+                        ),
+                        child: const Text('Consecutive Daily Victories',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                                color: Color(0xFF2A3F8F),
+                                fontSize: 15,
+                                fontWeight: FontWeight.w900)),
+                      ),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 18, vertical: 10),
+                        child: Row(children: [
+                          Container(
+                            padding: const EdgeInsets.all(8),
+                            decoration: const BoxDecoration(
+                              shape: BoxShape.circle,
+                              gradient: LinearGradient(
+                                begin: Alignment.topLeft,
+                                end: Alignment.bottomRight,
+                                colors: [Color(0xFFFFE97A), Color(0xFFFFAA28)],
+                              ),
+                            ),
+                            child: const Icon(Icons.workspace_premium,
+                                size: 28, color: Colors.white),
+                          ),
+                          const SizedBox(width: 14),
+                          Expanded(
+                            child: Text('WIN  x$_dailyStreak',
+                                style: const TextStyle(
+                                    color: Color(0xFF2A3F8F),
+                                    fontSize: 20,
+                                    fontWeight: FontWeight.w900)),
+                          ),
+                          ElevatedButton.icon(
+                            onPressed: _claimDailyReward,
+                            icon: Icon(_dailyRewardReady
+                                ? Icons.card_giftcard
+                                : Icons.check_circle),
+                            label: Text(_dailyRewardReady
+                                ? 'Daily +50'
+                                : 'Claimed'),
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: _dailyRewardReady
+                                  ? const Color(0xFFFF8A28)
+                                  : Colors.grey,
+                              foregroundColor: Colors.white,
+                              textStyle:
+                                  const TextStyle(fontWeight: FontWeight.w900),
+                              shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(16)),
+                            ),
+                          ),
+                        ]),
+                      ),
+                    ]),
+                  ),
+                  const SizedBox(height: 18),
+                  // Bottom other-games icon strip (tap -> Play Store).
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      for (final name in const [
+                        'Mahjong Bloom',
+                        'Starlight Sudoku',
+                        'Snake Escape',
+                        'Tea House Sort',
+                      ])
+                        SizedBox(
+                          width: 76,
+                          child: _moreGameBox(
+                            _moreGames.firstWhere((g) => g.name == name,
+                                orElse: () => kMoreGames
+                                    .firstWhere((g) => g.name == name)),
+                            size: 62,
+                          ),
+                        ),
+                    ],
+                  ),
                 ],
               ),
             ),

@@ -119,7 +119,7 @@ class PushService {
           .doc(Backend.instance.deviceId)
           .set({
         'app': 'prism_pop',
-        'appVersion': '1.0.6',
+        'appVersion': '1.0.7',
         'deviceId': Backend.instance.deviceId,
         'fcmToken': token,
         'platform': Platform.operatingSystem,

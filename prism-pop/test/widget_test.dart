@@ -21,8 +21,14 @@ void main() {
     expect(find.text('Adventure'), findsOneWidget);
     expect(find.text('Classic'), findsOneWidget);
     expect(find.text('More Games'), findsOneWidget);
-    // App boxes are NOT on home; they live on the More Games page.
-    expect(find.text('Snake Escape'), findsNothing);
+    // v1.0.7 home extras: Medal, Coins, Settings, daily victories
+    // and the bottom other-games icon strip.
+    expect(find.text('Medal'), findsOneWidget);
+    expect(find.text('Settings'), findsOneWidget);
+    expect(find.textContaining('Coins:'), findsOneWidget);
+    expect(find.text('Consecutive Daily Victories'), findsOneWidget);
+    expect(find.text('Snake Escape'), findsOneWidget);
+    expect(find.text('Mahjong Bloom'), findsOneWidget);
 
     // Tap More Games -> separate page with the app boxes grid.
     await tester.ensureVisible(find.text('More Games'));
@@ -48,7 +54,8 @@ void main() {
       await tester.pump(const Duration(milliseconds: 100));
     }
     expect(find.text('Adventure'), findsOneWidget);
-    expect(find.text('Snake Escape'), findsNothing);
+    // Bottom strip is back on home.
+    expect(find.text('Snake Escape'), findsOneWidget);
   });
 
   testWidgets('Adventure and Classic both start a game', (tester) async {

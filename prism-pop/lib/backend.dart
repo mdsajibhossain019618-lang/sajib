@@ -74,7 +74,7 @@ class Backend {
       'platform': Platform.operatingSystem,
       'osVersion': Platform.operatingSystemVersion,
       'app': 'prism_pop',
-      'appVersion': '1.0.6',
+      'appVersion': '1.0.7',
       'clientTime': DateTime.now().toUtc().toIso8601String(),
       ...extra,
     };
