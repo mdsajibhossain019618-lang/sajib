@@ -10,7 +10,7 @@ void main() {
     await tester.pumpWidget(const PrismPopApp());
     await tester.pump(const Duration(milliseconds: 2600));
     await tester.pump(const Duration(milliseconds: 500));
-    await tester.tap(find.text('PLAY'));
+    await tester.tap(find.text('Classic'));
     await tester.pump(const Duration(milliseconds: 500));
     final listeners = find.byType(Listener);
     expect(listeners, findsWidgets);

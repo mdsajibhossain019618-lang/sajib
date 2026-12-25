@@ -74,18 +74,18 @@ class Backend {
       'platform': Platform.operatingSystem,
       'osVersion': Platform.operatingSystemVersion,
       'app': 'prism_pop',
-      'appVersion': '1.0.5',
+      'appVersion': '1.0.6',
       'clientTime': DateTime.now().toUtc().toIso8601String(),
       ...extra,
     };
-    final offline = _offlineUntil != null &&
-        DateTime.now().isBefore(_offlineUntil!);
+    final offline =
+        _offlineUntil != null && DateTime.now().isBefore(_offlineUntil!);
     if (_ready && !offline) {
       try {
-        await FirebaseFirestore.instance
-            .collection('prism_pop_events')
-            .add({...event, 'serverTime': FieldValue.serverTimestamp()})
-            .timeout(const Duration(seconds: 5));
+        await FirebaseFirestore.instance.collection('prism_pop_events').add({
+          ...event,
+          'serverTime': FieldValue.serverTimestamp()
+        }).timeout(const Duration(seconds: 5));
         return;
       } catch (_) {
         _offlineUntil = DateTime.now().add(const Duration(seconds: 60));
@@ -121,10 +121,10 @@ class Backend {
     for (final item in queue) {
       try {
         final event = jsonDecode(item) as Map<String, dynamic>;
-        await FirebaseFirestore.instance
-            .collection('prism_pop_events')
-            .add({...event, 'serverTime': FieldValue.serverTimestamp()})
-            .timeout(const Duration(seconds: 5));
+        await FirebaseFirestore.instance.collection('prism_pop_events').add({
+          ...event,
+          'serverTime': FieldValue.serverTimestamp()
+        }).timeout(const Duration(seconds: 5));
       } catch (_) {
         _offlineUntil = DateTime.now().add(const Duration(seconds: 60));
         remaining.add(item);

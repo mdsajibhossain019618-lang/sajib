@@ -5,9 +5,12 @@ import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import 'ads.dart';
 import 'backend.dart';
+import 'more_games.dart';
+import 'push.dart';
 
 class Piece {
   Piece(this.cells, this.color);
@@ -112,7 +115,18 @@ List<int> shapeWeightsForLevel(int level) {
   ];
 }
 
-enum Screen { splash, home, game, end, spin }
+enum Screen { splash, home, game, end, spin, moreGames }
+
+/// Two ways to play the same board with exactly the same rules:
+/// Adventure is the level journey (clear the target lines to finish
+/// the level, then move to the next, harder level); Classic is the
+/// original endless run where the level rises with the score.
+enum GameMode { adventure, classic }
+
+/// Lines to clear to finish Adventure [level]. Grows gently and caps
+/// at 10; the pieces themselves also get harder every level (see
+/// [shapeWeightsForLevel]), so later levels stay challenging.
+int adventureTargetLines(int level) => 3 + min(7, (max(1, level) - 1) ~/ 2);
 
 /// Spin-wheel segments: points per segment and their pick weights.
 /// Big prizes are rare; every spin still wins something.
@@ -260,7 +274,8 @@ class GamePage extends StatefulWidget {
   State<GamePage> createState() => _GamePageState();
 }
 
-class _GamePageState extends State<GamePage> with TickerProviderStateMixin {
+class _GamePageState extends State<GamePage>
+    with TickerProviderStateMixin, WidgetsBindingObserver {
   static const int n = 8;
   final Random _rng = Random();
   final GlobalKey _boardKey = GlobalKey();
@@ -293,6 +308,12 @@ class _GamePageState extends State<GamePage> with TickerProviderStateMixin {
   int? _pendingWin; // points to award when the wheel stops
   String? _spinMessage;
   bool _secondChanceUsed = false;
+  GameMode _mode = GameMode.classic;
+  List<MoreGame> _moreGames = kMoreGames; // bundled, then remote-merged
+  String _moreGamesQuery = '';
+  bool _inForeground = true;
+  int _adventureLevel = 1; // persisted journey progress
+  bool _adventureWon = false; // end screen shows Level Complete
   bool _ending = false; // game-over already triggered; don't fire twice
   DateTime? _gameStart;
   Map<String, Object?>? _snapshot;
@@ -309,6 +330,11 @@ class _GamePageState extends State<GamePage> with TickerProviderStateMixin {
   final Set<int> _clearingCells = {};
 
   int get _level => _score ~/ 400 + 1;
+  // Difficulty level for piece dealing: the journey level in
+  // Adventure, the score level in Classic (original behaviour).
+  int get _effectiveLevel =>
+      _mode == GameMode.adventure ? _adventureLevel : _level;
+  int get _adventureTarget => adventureTargetLines(_adventureLevel);
   double get _levelFraction => (_score % 400) / 400;
   // Green bar = 10-level cycle, resets after the every-10-levels ad.
   double get _levelProgress => tenLevelProgress(_level, _levelFraction);
@@ -316,6 +342,7 @@ class _GamePageState extends State<GamePage> with TickerProviderStateMixin {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _bgAnim =
         AnimationController(vsync: this, duration: const Duration(seconds: 7))
           ..repeat(reverse: true);
@@ -325,12 +352,41 @@ class _GamePageState extends State<GamePage> with TickerProviderStateMixin {
           ..repeat();
     _loadPrefs();
     _startMusic();
+    // Foreground push -> toast (background pushes are shown by Android).
+    PushService.instance.foregroundMessage.addListener(_onPushForeground);
     // Professional splash: ~2.4s brand animation, tap to skip.
     _splashTimer = Timer(const Duration(milliseconds: 2400), _leaveSplash);
   }
 
   @override
+  // Leaving the app must silence it: pause music + SFX on
+  // paused/inactive/hidden/detached, resume music on return only
+  // when the music toggle is on. (Same fix needed in Snake Escape
+  // and the dashboard app.)
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    switch (state) {
+      case AppLifecycleState.resumed:
+        _inForeground = true;
+        if (_musicOn) _music.play();
+        break;
+      case AppLifecycleState.paused:
+      case AppLifecycleState.inactive:
+      case AppLifecycleState.hidden:
+      case AppLifecycleState.detached:
+        _inForeground = false;
+        _music.pause();
+        for (final player in _sfxPool) {
+          player.pause();
+        }
+        break;
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    PushService.instance.foregroundMessage.removeListener(_onPushForeground);
     _splashTimer?.cancel();
     _bgAnim.dispose();
     _borderAnim.dispose();
@@ -349,16 +405,23 @@ class _GamePageState extends State<GamePage> with TickerProviderStateMixin {
     setState(() {
       _best = prefs.getInt('best') ?? 0;
       _points = prefs.getInt('points') ?? 0;
+      _adventureLevel = prefs.getInt('adventure_level') ?? 1;
       _musicOn = prefs.getBool('music') ?? true;
       _soundOn = prefs.getBool('sound') ?? true;
     });
     if (_musicOn) _music.play();
+    PushService.instance.updateProfile({
+      'bestScore': _best,
+      'adventureLevel': _adventureLevel,
+      'points': _points,
+    });
   }
 
   Future<void> _savePrefs() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setInt('best', _best);
     await prefs.setInt('points', _points);
+    await prefs.setInt('adventure_level', _adventureLevel);
     await prefs.setBool('music', _musicOn);
     await prefs.setBool('sound', _soundOn);
   }
@@ -373,7 +436,7 @@ class _GamePageState extends State<GamePage> with TickerProviderStateMixin {
   }
 
   Future<void> _playSfx(String name) async {
-    if (!_soundOn) return;
+    if (!_soundOn || !_inForeground) return;
     try {
       // Round-robin pool: placement and vanish sounds can overlap
       // instead of cutting each other off. Full volume, above music.
@@ -392,7 +455,7 @@ class _GamePageState extends State<GamePage> with TickerProviderStateMixin {
 
   // Progressive difficulty, unlimited: see shapeWeightsForLevel.
   Piece _randomPiece() {
-    final weights = shapeWeightsForLevel(_level);
+    final weights = shapeWeightsForLevel(_effectiveLevel);
     var roll = _rng.nextInt(weights.fold(0, (a, b) => a + b));
     var index = 0;
     while (roll >= weights[index]) {
@@ -436,7 +499,8 @@ class _GamePageState extends State<GamePage> with TickerProviderStateMixin {
     });
   }
 
-  void _newGame() {
+  void _newGame([GameMode? mode]) {
+    if (mode != null) _mode = mode;
     setState(() {
       _board = List.generate(n, (_) => List.filled(n, null));
       _score = 0;
@@ -451,13 +515,54 @@ class _GamePageState extends State<GamePage> with TickerProviderStateMixin {
       _adBusy = false;
       _adLoadingName = null;
       _secondChanceUsed = false;
+      _adventureWon = false;
       _ending = false;
       _snapshot = null;
       _screen = Screen.game;
       _gameStart = DateTime.now();
     });
     _playSfx('click');
-    Backend.instance.log('game_start');
+    Backend.instance.log('game_start', {
+      'mode': _mode.name,
+      'level': _effectiveLevel,
+    });
+  }
+
+  // Adventure: target lines cleared -> level complete. The journey
+  // level advances (and is saved), bonus points land, and crossing a
+  // multiple of 10 still shows the interstitial, exactly like Classic.
+  void _completeAdventureLevel() {
+    if (_ending) return;
+    _ending = true;
+    final finished = _adventureLevel;
+    _points += 50;
+    _adventureLevel++;
+    _adventureWon = true;
+    _savePrefs();
+    _playSfx('levelup');
+    PushService.instance.updateProfile({
+      'bestScore': _best,
+      'lastScore': _score,
+      'lastLevel': finished,
+      'adventureLevel': _adventureLevel,
+      'mode': _mode.name,
+      'points': _points,
+    });
+    Backend.instance.log('level_complete', {
+      'mode': _mode.name,
+      'level': finished,
+      'score': _score,
+      'lines': _lines,
+    });
+    void show() {
+      if (mounted) setState(() => _screen = Screen.end);
+    }
+
+    if (crossedInterstitialLevel(finished, _adventureLevel)) {
+      Ads.instance.showInterstitial(show);
+    } else {
+      show();
+    }
   }
 
   bool _canPlace(Piece piece, int row, int col) =>
@@ -596,13 +701,21 @@ class _GamePageState extends State<GamePage> with TickerProviderStateMixin {
 
   void _afterMove(int oldLevel) {
     _savePrefs();
-    if (_level > oldLevel) {
+    if (_mode == GameMode.adventure &&
+        _screen == Screen.game &&
+        !_ending &&
+        _lines >= _adventureTarget) {
+      _completeAdventureLevel();
+      return;
+    }
+    if (_mode == GameMode.classic && _level > oldLevel) {
       _playSfx('levelup');
       Backend.instance.log('level_up', {'level': _level, 'score': _score});
     }
     // Interstitial ad every 10 levels (reaching level 10, 20, 30...),
     // then continue the same game. No interstitial at game over.
-    if (crossedInterstitialLevel(oldLevel, _level) &&
+    if (_mode == GameMode.classic &&
+        crossedInterstitialLevel(oldLevel, _level) &&
         _screen == Screen.game &&
         !_ending) {
       Ads.instance.showInterstitial(() {
@@ -641,9 +754,17 @@ class _GamePageState extends State<GamePage> with TickerProviderStateMixin {
     final seconds = _gameStart == null
         ? 0
         : DateTime.now().difference(_gameStart!).inSeconds;
+    PushService.instance.updateProfile({
+      'bestScore': _best,
+      'lastScore': _score,
+      'lastLevel': _effectiveLevel,
+      'adventureLevel': _adventureLevel,
+      'mode': _mode.name,
+    });
     Backend.instance.log('game_end', {
+      'mode': _mode.name,
       'score': _score,
-      'level': _level,
+      'level': _effectiveLevel,
       'lines': _lines,
       'moves': _moves,
       'seconds': seconds,
@@ -865,6 +986,14 @@ class _GamePageState extends State<GamePage> with TickerProviderStateMixin {
     );
   }
 
+  void _onPushForeground() {
+    final message = PushService.instance.foregroundMessage.value;
+    if (message == null || !mounted) return;
+    _playSfx('levelup');
+    _toast(
+        '🔔 ${pushToastText(title: message.notification?.title, body: message.notification?.body, data: message.data)}');
+  }
+
   void _toast(String msg) {
     // Floating, lifted above the bottom banner ad: the old default
     // SnackBar sat behind/over the banner and was easy to miss, which
@@ -994,7 +1123,7 @@ class _GamePageState extends State<GamePage> with TickerProviderStateMixin {
 
   void _toggleMusic() {
     setState(() => _musicOn = !_musicOn);
-    if (_musicOn) {
+    if (_musicOn && _inForeground) {
       _music.play();
     } else {
       _music.pause();
@@ -1148,214 +1277,762 @@ class _GamePageState extends State<GamePage> with TickerProviderStateMixin {
     );
   }
 
-  Widget _homeScreen() {
-    return LayoutBuilder(builder: (context, constraints) {
-      return SingleChildScrollView(
-        child: ConstrainedBox(
-          constraints: BoxConstraints(minHeight: constraints.maxHeight),
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(24, 18, 24, 14),
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                // Floating premium logo with glow ring.
-                AnimatedBuilder(
-                  animation: _bgAnim,
-                  builder: (context, child) => Transform.translate(
-                    offset: Offset(0, -7 * _bgAnim.value),
-                    child: child,
-                  ),
-                  child: Container(
-                    padding: const EdgeInsets.all(18),
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      gradient: RadialGradient(colors: [
-                        Colors.white.withOpacity(0.22),
-                        Colors.white.withOpacity(0.04),
-                      ]),
-                      border: Border.all(
-                          color: Colors.white.withOpacity(0.35), width: 1.5),
-                      boxShadow: [
-                        BoxShadow(
-                            color: const Color(0xFFAA64FF).withOpacity(0.55),
-                            blurRadius: 34,
-                            spreadRadius: 2),
-                      ],
-                    ),
-                    child: Stack(alignment: Alignment.center, children: [
-                      Column(mainAxisSize: MainAxisSize.min, children: [
-                        Row(mainAxisSize: MainAxisSize.min, children: [
-                          _glossyCell(kColors[0], 42),
-                          _glossyCell(kColors[1], 42),
-                        ]),
-                        Row(mainAxisSize: MainAxisSize.min, children: [
-                          _glossyCell(kColors[4], 42),
-                          _glossyCell(kColors[3], 42),
-                        ]),
-                      ]),
-                      const Icon(Icons.star, size: 36, color: Colors.white),
-                    ]),
-                  ),
-                ),
-                const SizedBox(height: 18),
-                ShaderMask(
-                  shaderCallback: (bounds) => const LinearGradient(
-                    colors: [
-                      Color(0xFFFF5C5C),
-                      Color(0xFFFFAA28),
-                      Color(0xFFFFDC3C),
-                      Color(0xFF46D26E),
-                      Color(0xFF32AAFF),
-                      Color(0xFFAA64FF),
-                    ],
-                  ).createShader(bounds),
-                  child: const Text('PRISM POP!',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                          fontSize: 48,
-                          fontWeight: FontWeight.w900,
-                          color: Colors.white,
-                          letterSpacing: 1.5,
-                          shadows: [
-                            Shadow(
-                                color: Colors.black38,
-                                blurRadius: 12,
-                                offset: Offset(0, 4)),
-                          ])),
-                ),
-                const SizedBox(height: 6),
-                const Text('Drag blocks - Fill a line - Pop it!',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(color: Colors.white70, fontSize: 15)),
-                const SizedBox(height: 22),
-                // Glass stat pills: best score + spin points.
-                FittedBox(
-                  fit: BoxFit.scaleDown,
-                  child: Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        _homePill(Icons.emoji_events, 'Best', '$_best',
-                            const Color(0xFFFFDC3C)),
-                        const SizedBox(width: 12),
-                        _homePill(Icons.star, 'Points', '$_points',
-                            const Color(0xFFFF5CA8)),
-                      ]),
-                ),
-                const SizedBox(height: 28),
-                // Big gradient PLAY with pulse glow.
-                AnimatedBuilder(
-                  animation: _bgAnim,
-                  builder: (context, child) => Container(
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(34),
-                      boxShadow: [
-                        BoxShadow(
-                          color: const Color(0xFF46D26E)
-                              .withOpacity(0.35 + 0.30 * _bgAnim.value),
-                          blurRadius: 22 + 12 * _bgAnim.value,
-                          offset: const Offset(0, 8),
-                        ),
-                      ],
-                    ),
-                    child: child,
-                  ),
-                  child: Material(
-                    color: Colors.transparent,
-                    child: InkWell(
-                      onTap: _newGame,
-                      borderRadius: BorderRadius.circular(34),
-                      child: Ink(
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(34),
-                          gradient: const LinearGradient(
-                            begin: Alignment.topLeft,
-                            end: Alignment.bottomRight,
-                            colors: [Color(0xFF5CE88A), Color(0xFF1FA84F)],
-                          ),
-                          border: Border.all(
-                              color: Colors.white.withOpacity(0.6), width: 1.5),
-                        ),
-                        child: const Padding(
-                          padding: EdgeInsets.symmetric(
-                              horizontal: 56, vertical: 18),
-                          child: Row(mainAxisSize: MainAxisSize.min, children: [
-                            Icon(Icons.play_arrow_rounded,
-                                size: 34, color: Colors.white),
-                            SizedBox(width: 6),
-                            Text('PLAY',
-                                style: TextStyle(
-                                    fontSize: 30,
-                                    fontWeight: FontWeight.w900,
-                                    color: Colors.white,
-                                    letterSpacing: 2)),
-                          ]),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 16),
-                FittedBox(
-                    fit: BoxFit.scaleDown,
-                    child: Material(
-                      color: Colors.transparent,
-                      child: InkWell(
-                        onTap: _openSpin,
-                        borderRadius: BorderRadius.circular(28),
-                        child: Ink(
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(28),
-                            gradient: const LinearGradient(
-                              begin: Alignment.topLeft,
-                              end: Alignment.bottomRight,
-                              colors: [Color(0xFFFFC94D), Color(0xFFFF8A28)],
-                            ),
-                            boxShadow: [
-                              BoxShadow(
-                                  color:
-                                      const Color(0xFFFFAA28).withOpacity(0.45),
-                                  blurRadius: 16,
-                                  offset: const Offset(0, 6)),
-                            ],
-                          ),
-                          child: const Padding(
-                            padding: EdgeInsets.symmetric(
-                                horizontal: 34, vertical: 14),
-                            child:
-                                Row(mainAxisSize: MainAxisSize.min, children: [
-                              Icon(Icons.casino, color: Color(0xFF241B57)),
-                              SizedBox(width: 8),
-                              Text('Spin & Win Points',
-                                  style: TextStyle(
-                                      fontSize: 18,
-                                      fontWeight: FontWeight.w900,
-                                      color: Color(0xFF241B57))),
-                            ]),
-                          ),
-                        ),
-                      ),
-                    )),
-                const SizedBox(height: 22),
-                // Separate Music / Sound glass toggles.
-                Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-                  _homeToggle(_musicOn ? Icons.music_note : Icons.music_off,
-                      'Music', _musicOn, _toggleMusic),
-                  const SizedBox(width: 12),
-                  _homeToggle(_soundOn ? Icons.volume_up : Icons.volume_off,
-                      'Sound', _soundOn, _toggleSound),
-                ]),
-                const SizedBox(height: 20),
-                const Text(
-                  'Level barle game kothin hobe - kotodur jete parben?',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(color: Colors.white38, fontSize: 12),
-                ),
-              ],
+  // --- Premium home (v1.0.6) ---------------------------------------
+  // Big glossy PRISM POP logo, Adventure / Classic mode buttons and a
+  // More Games shelf of glossy app boxes, in the style the owner
+  // asked for, with original Prism Pop branding throughout.
+
+  // Open the More Games page: show bundled/cached boxes instantly,
+  // then fetch the remote Firestore list and merge it in, so a game
+  // added from the dashboard appears without an app update.
+  void _openMoreGames() {
+    _playSfx('click');
+    setState(() {
+      _screen = Screen.moreGames;
+      _moreGamesQuery = '';
+    });
+    MoreGamesService.instance.cached().then((games) {
+      if (mounted && _screen == Screen.moreGames) {
+        setState(() => _moreGames = games);
+      }
+    });
+    MoreGamesService.instance.refresh().then((games) {
+      if (mounted && _screen == Screen.moreGames) {
+        setState(() => _moreGames = games);
+      }
+    });
+  }
+
+  Future<void> _openMoreGame(MoreGame game) async {
+    _playSfx('click');
+    Backend.instance.log('more_game_tap', {'game': game.packageId});
+    var opened = false;
+    try {
+      opened = await launchUrl(Uri.parse(game.storeUrl),
+          mode: LaunchMode.externalApplication);
+    } catch (_) {
+      opened = false;
+    }
+    if (!opened && mounted) {
+      _toast('Play Store khula jayni — internet on kore abar try korun');
+    }
+  }
+
+  // One glossy logo letter: rainbow gradient face, white gloss shine,
+  // chunky drop shadow and a slight playful tilt.
+  Widget _logoLetter(String letter, Color color, double size, double tilt) {
+    return Transform.rotate(
+      angle: tilt,
+      child: Stack(children: [
+        // Chunky 3D base.
+        Transform.translate(
+          offset: const Offset(0, 5),
+          child: Text(letter,
+              style: TextStyle(
+                  fontSize: size,
+                  fontWeight: FontWeight.w900,
+                  height: 1,
+                  color: Color.lerp(color, Colors.black, 0.45))),
+        ),
+        ShaderMask(
+          shaderCallback: (bounds) => LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [
+              Color.lerp(color, Colors.white, 0.55)!,
+              color,
+              Color.lerp(color, Colors.black, 0.18)!,
+            ],
+            stops: const [0, 0.45, 1],
+          ).createShader(bounds),
+          child: Text(letter,
+              style: TextStyle(
+                  fontSize: size,
+                  fontWeight: FontWeight.w900,
+                  height: 1,
+                  color: Colors.white,
+                  shadows: const [
+                    Shadow(
+                        color: Colors.black38,
+                        blurRadius: 10,
+                        offset: Offset(0, 6)),
+                  ])),
+        ),
+        // Gloss shine dot.
+        Positioned(
+          left: size * 0.16,
+          top: size * 0.10,
+          child: Container(
+            width: size * 0.20,
+            height: size * 0.12,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(size),
+              color: Colors.white.withOpacity(0.75),
             ),
           ),
         ),
-      );
-    });
+      ]),
+    );
+  }
+
+  Widget _prismLogo() {
+    const prism = 'PRISM';
+    const tilts = [-0.06, 0.04, -0.03, 0.05, -0.05];
+    return AnimatedBuilder(
+      animation: _bgAnim,
+      builder: (context, child) => Transform.translate(
+        offset: Offset(0, -6 * _bgAnim.value),
+        child: child,
+      ),
+      child: Column(mainAxisSize: MainAxisSize.min, children: [
+        // Golden prism gem crowning the logo.
+        Container(
+          padding: const EdgeInsets.all(7),
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            gradient: const LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [Color(0xFFFFE97A), Color(0xFFFFAA28)],
+            ),
+            border: Border.all(color: Colors.white, width: 2),
+            boxShadow: [
+              BoxShadow(
+                  color: const Color(0xFFFFAA28).withOpacity(0.7),
+                  blurRadius: 18,
+                  offset: const Offset(0, 4)),
+            ],
+          ),
+          child: const Icon(Icons.diamond, size: 26, color: Colors.white),
+        ),
+        const SizedBox(height: 2),
+        FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Row(mainAxisSize: MainAxisSize.min, children: [
+            for (var i = 0; i < prism.length; i++)
+              _logoLetter(prism[i], kColors[i % kColors.length], 56, tilts[i]),
+          ]),
+        ),
+        // POP! in glossy cyan italic, like a second logo line.
+        Stack(children: [
+          Transform.translate(
+            offset: const Offset(0, 5),
+            child: const Text('POP!',
+                style: TextStyle(
+                    fontSize: 48,
+                    fontWeight: FontWeight.w900,
+                    fontStyle: FontStyle.italic,
+                    height: 1,
+                    letterSpacing: 4,
+                    color: Color(0xFF0B4F8A))),
+          ),
+          ShaderMask(
+            shaderCallback: (bounds) => const LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [Color(0xFF9BF3FF), Color(0xFF22C8F5), Color(0xFF0E8FE0)],
+              stops: [0, 0.5, 1],
+            ).createShader(bounds),
+            child: const Text('POP!',
+                style: TextStyle(
+                    fontSize: 48,
+                    fontWeight: FontWeight.w900,
+                    fontStyle: FontStyle.italic,
+                    height: 1,
+                    letterSpacing: 4,
+                    color: Colors.white,
+                    shadows: [
+                      Shadow(
+                          color: Colors.black38,
+                          blurRadius: 12,
+                          offset: Offset(0, 6)),
+                    ])),
+          ),
+        ]),
+        const SizedBox(height: 4),
+        const Text('D R A G   •   M A T C H   •   P O P',
+            style: TextStyle(
+                color: Color(0xFFBFE9FF),
+                fontSize: 13,
+                fontWeight: FontWeight.w900,
+                letterSpacing: 1)),
+      ]),
+    );
+  }
+
+  // Wide glossy mode button with icon, title, subtitle and shine.
+  Widget _modeButton({
+    required IconData icon,
+    required String title,
+    required String subtitle,
+    required List<Color> colors,
+    required VoidCallback onTap,
+  }) {
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(22),
+        child: Ink(
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(22),
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: colors,
+            ),
+            border:
+                Border.all(color: Colors.white.withOpacity(0.65), width: 1.6),
+            boxShadow: [
+              BoxShadow(
+                  color: colors.last.withOpacity(0.65),
+                  blurRadius: 18,
+                  offset: const Offset(0, 7)),
+            ],
+          ),
+          child: Stack(children: [
+            // Top gloss shine.
+            Positioned(
+              left: 14,
+              right: 14,
+              top: 6,
+              child: Container(
+                height: 16,
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(12),
+                  color: Colors.white.withOpacity(0.28),
+                ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+              child: Row(children: [
+                Container(
+                  padding: const EdgeInsets.all(9),
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: Colors.white.withOpacity(0.25),
+                    border: Border.all(color: Colors.white, width: 1.6),
+                  ),
+                  child: Icon(icon, size: 28, color: Colors.white),
+                ),
+                const SizedBox(width: 16),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(title,
+                          style: const TextStyle(
+                              fontSize: 24,
+                              fontWeight: FontWeight.w900,
+                              fontStyle: FontStyle.italic,
+                              height: 1.05,
+                              color: Colors.white,
+                              shadows: [
+                                Shadow(
+                                    color: Colors.black26,
+                                    blurRadius: 6,
+                                    offset: Offset(0, 3)),
+                              ])),
+                      Text(subtitle,
+                          style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w800,
+                              color: Colors.white.withOpacity(0.92))),
+                    ],
+                  ),
+                ),
+                const Icon(Icons.chevron_right, size: 30, color: Colors.white),
+              ]),
+            ),
+          ]),
+        ),
+      ),
+    );
+  }
+
+  // One glossy More Games app box: drawn icon + name pill below.
+  // Professional glossy app-icon box: rounded squircle, gradient,
+  // drawn art / bold symbol badge, gloss highlight and shadow.
+  Widget _moreGameBox(MoreGame game, {double size = 78}) {
+    final radius = BorderRadius.circular(size * 0.28);
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: () => _openMoreGame(game),
+        borderRadius: radius,
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          Container(
+            width: size,
+            height: size,
+            decoration: BoxDecoration(
+              borderRadius: radius,
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [
+                  Color.lerp(game.colors.first, Colors.white, 0.25)!,
+                  game.colors.first,
+                  game.colors.last,
+                  Color.lerp(game.colors.last, Colors.black, 0.25)!,
+                ],
+                stops: const [0, 0.35, 0.8, 1],
+              ),
+              border: Border.all(color: Colors.white, width: 2.4),
+              boxShadow: [
+                BoxShadow(
+                    color: game.colors.last.withOpacity(0.70),
+                    blurRadius: 16,
+                    offset: const Offset(0, 7)),
+                BoxShadow(
+                    color: Colors.black.withOpacity(0.25),
+                    blurRadius: 6,
+                    offset: const Offset(0, 3)),
+              ],
+            ),
+            child: ClipRRect(
+              borderRadius: radius,
+              child: Stack(children: [
+                Positioned.fill(
+                  child: CustomPaint(painter: _MoreGameIconPainter(game.kind)),
+                ),
+                if (game.kind == 'emoji')
+                  Center(
+                    child: Container(
+                      width: size * 0.62,
+                      height: size * 0.62,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        gradient: RadialGradient(colors: [
+                          Colors.white.withOpacity(0.95),
+                          Colors.white.withOpacity(0.55),
+                        ]),
+                        border: Border.all(color: Colors.white, width: 2),
+                        boxShadow: [
+                          BoxShadow(
+                              color: Colors.black.withOpacity(0.30),
+                              blurRadius: 10,
+                              offset: const Offset(0, 4)),
+                        ],
+                      ),
+                      child: Stack(alignment: Alignment.center, children: [
+                        Icon(moreGameSymbol(game),
+                            size: size * 0.40,
+                            color: game.colors.last,
+                            shadows: const [
+                              Shadow(
+                                  color: Colors.black26,
+                                  blurRadius: 4,
+                                  offset: Offset(0, 2)),
+                            ]),
+                        // Small theme emoji as a corner accent only.
+                        Positioned(
+                          right: size * 0.02,
+                          bottom: size * 0.02,
+                          child: Text(game.emoji,
+                              style: TextStyle(fontSize: size * 0.20)),
+                        ),
+                      ]),
+                    ),
+                  ),
+                // Diagonal gloss highlight across the top.
+                Positioned(
+                  left: -size * 0.2,
+                  right: -size * 0.2,
+                  top: -size * 0.34,
+                  child: Transform.rotate(
+                    angle: -0.35,
+                    child: Container(
+                      height: size * 0.52,
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          colors: [
+                            Colors.white.withOpacity(0.55),
+                            Colors.white.withOpacity(0.05),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                // Inner rim light.
+                Positioned.fill(
+                  child: Container(
+                    decoration: BoxDecoration(
+                      borderRadius: radius,
+                      border: Border.all(
+                          color: Colors.white.withOpacity(0.55), width: 1.2),
+                    ),
+                  ),
+                ),
+              ]),
+            ),
+          ),
+          const SizedBox(height: 6),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(12),
+              gradient: const LinearGradient(
+                  colors: [Color(0xFF5B7CFF), Color(0xFF3A4FD0)]),
+              border: Border.all(color: Colors.white.withOpacity(0.7)),
+              boxShadow: [
+                BoxShadow(
+                    color: Colors.black.withOpacity(0.3),
+                    blurRadius: 6,
+                    offset: const Offset(0, 3)),
+              ],
+            ),
+            child: Text(game.name,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w900,
+                    color: Colors.white)),
+          ),
+        ]),
+      ),
+    );
+  }
+
+  Widget _homeScreen() {
+    return Container(
+      // Bright blue home backdrop, premium and clean; the game screen
+      // keeps its deep purple prism backdrop.
+      decoration: const BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [Color(0xFF123A9E), Color(0xFF0B5FD6), Color(0xFF0A8FE0)],
+        ),
+      ),
+      child: LayoutBuilder(builder: (context, constraints) {
+        return SingleChildScrollView(
+          child: ConstrainedBox(
+            constraints: BoxConstraints(minHeight: constraints.maxHeight),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(24, 14, 24, 16),
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  // Top row: best/points pills + golden Spin medal.
+                  Row(children: [
+                    _homePill(Icons.emoji_events, 'Best', '$_best',
+                        const Color(0xFFFFDC3C)),
+                    const Spacer(),
+                    GestureDetector(
+                      onTap: _openSpin,
+                      child: Column(mainAxisSize: MainAxisSize.min, children: [
+                        Stack(clipBehavior: Clip.none, children: [
+                          Container(
+                            padding: const EdgeInsets.all(9),
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              gradient: const LinearGradient(
+                                begin: Alignment.topLeft,
+                                end: Alignment.bottomRight,
+                                colors: [Color(0xFFFFE97A), Color(0xFFFF8A28)],
+                              ),
+                              border: Border.all(color: Colors.white, width: 2),
+                              boxShadow: [
+                                BoxShadow(
+                                    color: const Color(0xFFFFAA28)
+                                        .withOpacity(0.7),
+                                    blurRadius: 14,
+                                    offset: const Offset(0, 4)),
+                              ],
+                            ),
+                            child: const Icon(Icons.casino,
+                                size: 26, color: Colors.white),
+                          ),
+                          Positioned(
+                            right: -2,
+                            top: -2,
+                            child: Container(
+                              width: 13,
+                              height: 13,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                color: const Color(0xFFFF5C5C),
+                                border:
+                                    Border.all(color: Colors.white, width: 1.6),
+                              ),
+                            ),
+                          ),
+                        ]),
+                        const SizedBox(height: 2),
+                        const Text('Spin',
+                            style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 13,
+                                fontWeight: FontWeight.w900)),
+                      ]),
+                    ),
+                  ]),
+                  const SizedBox(height: 10),
+                  _prismLogo(),
+                  const SizedBox(height: 16),
+                  // Adventure journey card (white, like a trophy card).
+                  Container(
+                    width: double.infinity,
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(18),
+                      boxShadow: [
+                        BoxShadow(
+                            color: Colors.black.withOpacity(0.30),
+                            blurRadius: 14,
+                            offset: const Offset(0, 6)),
+                      ],
+                    ),
+                    child: Column(children: [
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.symmetric(vertical: 7),
+                        decoration: const BoxDecoration(
+                          color: Color(0xFFB9C8F5),
+                          borderRadius:
+                              BorderRadius.vertical(top: Radius.circular(18)),
+                        ),
+                        child: const Text('Adventure Journey',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                                color: Color(0xFF2A3F8F),
+                                fontSize: 15,
+                                fontWeight: FontWeight.w900)),
+                      ),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 18, vertical: 10),
+                        child: Row(children: [
+                          Container(
+                            padding: const EdgeInsets.all(8),
+                            decoration: const BoxDecoration(
+                              shape: BoxShape.circle,
+                              gradient: LinearGradient(
+                                begin: Alignment.topLeft,
+                                end: Alignment.bottomRight,
+                                colors: [Color(0xFFFFE97A), Color(0xFFFFAA28)],
+                              ),
+                            ),
+                            child: const Icon(Icons.emoji_events,
+                                size: 28, color: Colors.white),
+                          ),
+                          const SizedBox(width: 14),
+                          Expanded(
+                            child: Text(
+                                'Level $_adventureLevel  •  pop $_adventureTarget lines',
+                                style: const TextStyle(
+                                    color: Color(0xFF2A3F8F),
+                                    fontSize: 17,
+                                    fontWeight: FontWeight.w900)),
+                          ),
+                          Column(mainAxisSize: MainAxisSize.min, children: [
+                            const Icon(Icons.star,
+                                size: 20, color: Color(0xFFFF5CA8)),
+                            Text('$_points',
+                                style: const TextStyle(
+                                    color: Color(0xFF2A3F8F),
+                                    fontSize: 15,
+                                    fontWeight: FontWeight.w900)),
+                          ]),
+                        ]),
+                      ),
+                    ]),
+                  ),
+                  const SizedBox(height: 18),
+                  _modeButton(
+                    icon: Icons.place,
+                    title: 'Adventure',
+                    subtitle:
+                        'Level $_adventureLevel — pop $_adventureTarget lines to win',
+                    colors: const [Color(0xFFFFC94D), Color(0xFFF59A00)],
+                    onTap: () => _newGame(GameMode.adventure),
+                  ),
+                  const SizedBox(height: 14),
+                  _modeButton(
+                    icon: Icons.all_inclusive,
+                    title: 'Classic',
+                    subtitle: 'Endless — kotodur jete parben?',
+                    colors: const [Color(0xFF2AD4A0), Color(0xFF0FA37A)],
+                    onTap: () => _newGame(GameMode.classic),
+                  ),
+                  const SizedBox(height: 14),
+                  _modeButton(
+                    icon: Icons.sports_esports,
+                    title: 'More Games',
+                    subtitle: 'Amader baki game gulo dekhen',
+                    colors: const [Color(0xFF38C8FF), Color(0xFF0E8FE0)],
+                    onTap: _openMoreGames,
+                  ),
+                  const SizedBox(height: 18),
+                  // Separate Music / Sound glass toggles.
+                  Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+                    _homeToggle(_musicOn ? Icons.music_note : Icons.music_off,
+                        'Music', _musicOn, _toggleMusic),
+                    const SizedBox(width: 12),
+                    _homeToggle(_soundOn ? Icons.volume_up : Icons.volume_off,
+                        'Sound', _soundOn, _toggleSound),
+                  ]),
+                ],
+              ),
+            ),
+          ),
+        );
+      }),
+    );
+  }
+
+  // Separate More Games page: glossy app boxes (drawn logo + name)
+  // in a grid. Tapping a box opens its Play Store listing.
+  Widget _moreGamesScreen() {
+    final query = _moreGamesQuery.trim().toLowerCase();
+    final games = query.isEmpty
+        ? _moreGames
+        : _moreGames
+            .where((g) => g.name.toLowerCase().contains(query))
+            .toList();
+    return Container(
+      decoration: const BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [Color(0xFF123A9E), Color(0xFF0B5FD6), Color(0xFF0A8FE0)],
+        ),
+      ),
+      child: LayoutBuilder(builder: (context, constraints) {
+        return SingleChildScrollView(
+          child: ConstrainedBox(
+            constraints: BoxConstraints(minHeight: constraints.maxHeight),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(20, 14, 20, 18),
+              child: Column(children: [
+                Row(children: [
+                  Material(
+                    color: Colors.transparent,
+                    child: InkWell(
+                      onTap: () {
+                        _playSfx('click');
+                        setState(() => _screen = Screen.home);
+                      },
+                      borderRadius: BorderRadius.circular(16),
+                      child: Ink(
+                        padding: const EdgeInsets.all(9),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(16),
+                          color: Colors.white.withOpacity(0.18),
+                          border: Border.all(
+                              color: Colors.white.withOpacity(0.6), width: 1.4),
+                        ),
+                        child: const Icon(Icons.arrow_back,
+                            color: Colors.white, size: 24),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 14),
+                  const Icon(Icons.sports_esports,
+                      color: Colors.white, size: 30),
+                  const SizedBox(width: 8),
+                  const Expanded(
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      alignment: Alignment.centerLeft,
+                      child: Text('More Games',
+                          style: TextStyle(
+                              color: Colors.white,
+                              fontSize: 30,
+                              fontWeight: FontWeight.w900,
+                              fontStyle: FontStyle.italic,
+                              shadows: [
+                                Shadow(
+                                    color: Colors.black26,
+                                    blurRadius: 8,
+                                    offset: Offset(0, 3)),
+                              ])),
+                    ),
+                  ),
+                ]),
+                const SizedBox(height: 8),
+                Text(
+                    '${_moreGames.length}ta game — ekta-te tap korun, Play Store khulbe',
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                        color: Color(0xFFBFE9FF),
+                        fontSize: 14,
+                        fontWeight: FontWeight.w800)),
+                const SizedBox(height: 14),
+                // Search across all boxes.
+                TextField(
+                  onChanged: (v) => setState(() => _moreGamesQuery = v),
+                  style: const TextStyle(
+                      color: Color(0xFF123A9E), fontWeight: FontWeight.w800),
+                  decoration: InputDecoration(
+                    hintText: 'Game khujun…',
+                    hintStyle: const TextStyle(color: Color(0xFF5B7CFF)),
+                    prefixIcon:
+                        const Icon(Icons.search, color: Color(0xFF123A9E)),
+                    filled: true,
+                    fillColor: Colors.white,
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(18),
+                      borderSide: BorderSide.none,
+                    ),
+                    contentPadding: const EdgeInsets.symmetric(vertical: 12),
+                  ),
+                ),
+                const SizedBox(height: 18),
+                if (games.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 30),
+                    child: Text('Ei name-e kono game nai',
+                        style: TextStyle(
+                            color: Colors.white,
+                            fontSize: 16,
+                            fontWeight: FontWeight.w800)),
+                  )
+                else
+                  GridView.count(
+                    crossAxisCount: 3,
+                    shrinkWrap: true,
+                    physics: const NeverScrollableScrollPhysics(),
+                    mainAxisSpacing: 20,
+                    crossAxisSpacing: 12,
+                    childAspectRatio: 0.72,
+                    children: [
+                      for (final game in games) _moreGameBox(game, size: 86),
+                    ],
+                  ),
+                const SizedBox(height: 24),
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(18),
+                    color: Colors.white.withOpacity(0.14),
+                    border: Border.all(color: Colors.white.withOpacity(0.4)),
+                  ),
+                  child: const Row(mainAxisSize: MainAxisSize.min, children: [
+                    Icon(Icons.storefront, color: Color(0xFFFFDC3C), size: 20),
+                    SizedBox(width: 8),
+                    Flexible(
+                      child: Text('Sob game Play Store-e pawa jabe',
+                          style: TextStyle(
+                              color: Colors.white,
+                              fontSize: 14,
+                              fontWeight: FontWeight.w800)),
+                    ),
+                  ]),
+                ),
+              ]),
+            ),
+          ),
+        );
+      }),
+    );
   }
 
   Widget _homePill(IconData icon, String label, String value, Color color) {
@@ -1665,12 +2342,15 @@ class _GamePageState extends State<GamePage> with TickerProviderStateMixin {
       Padding(
         padding: const EdgeInsets.fromLTRB(10, 8, 10, 0),
         child: Row(children: [
-          const Expanded(
+          Expanded(
             child: FittedBox(
               fit: BoxFit.scaleDown,
               alignment: Alignment.centerLeft,
-              child: Text('PRISM POP!',
-                  style: TextStyle(
+              child: Text(
+                  _mode == GameMode.adventure
+                      ? 'PRISM POP!  🗺️ Lv $_adventureLevel'
+                      : 'PRISM POP!  ∞ Classic',
+                  style: const TextStyle(
                       fontSize: 22,
                       fontWeight: FontWeight.w900,
                       color: Colors.white)),
@@ -1692,7 +2372,7 @@ class _GamePageState extends State<GamePage> with TickerProviderStateMixin {
                 icon: Icon(_soundOn ? Icons.volume_up : Icons.volume_off,
                     color: Colors.white)),
             IconButton(
-                onPressed: _newGame,
+                onPressed: () => _newGame(),
                 icon: const Icon(Icons.refresh, color: Colors.white)),
           ])
             SizedBox(
@@ -1714,7 +2394,7 @@ class _GamePageState extends State<GamePage> with TickerProviderStateMixin {
           _statCard('SCORE', '$_score', const Color(0xFFFF5C5C)),
           _statCard('BEST', '$_best', const Color(0xFF241B57)),
           _statCard('COMBO', 'x$_combo', const Color(0xFFFFAA28)),
-          _statCard('LEVEL', '$_level', const Color(0xFF32AAFF)),
+          _statCard('LEVEL', '$_effectiveLevel', const Color(0xFF32AAFF)),
         ]),
       ),
       Padding(
@@ -1725,7 +2405,9 @@ class _GamePageState extends State<GamePage> with TickerProviderStateMixin {
             const SizedBox(width: 4),
             Expanded(
               child: Text(
-                'Level $_level - next ad: level ${((_level ~/ 10) + 1) * 10}',
+                _mode == GameMode.adventure
+                    ? 'Adventure Lv $_adventureLevel — pop $_lines/$_adventureTarget lines'
+                    : 'Level $_level - next ad: level ${((_level ~/ 10) + 1) * 10}',
                 overflow: TextOverflow.ellipsis,
                 style: const TextStyle(
                     color: Colors.white70,
@@ -1733,7 +2415,8 @@ class _GamePageState extends State<GamePage> with TickerProviderStateMixin {
                     fontWeight: FontWeight.w700),
               ),
             ),
-            Text('${(_levelProgress * 100).round()}%',
+            Text(
+                '${((_mode == GameMode.adventure ? (_lines / _adventureTarget).clamp(0.0, 1.0) : _levelProgress) * 100).round()}%',
                 style: const TextStyle(
                     color: Color(0xFF46D26E),
                     fontSize: 11,
@@ -1743,7 +2426,11 @@ class _GamePageState extends State<GamePage> with TickerProviderStateMixin {
           ClipRRect(
             borderRadius: BorderRadius.circular(8),
             child: TweenAnimationBuilder<double>(
-              tween: Tween(begin: 0, end: _levelProgress),
+              tween: Tween(
+                  begin: 0,
+                  end: _mode == GameMode.adventure
+                      ? (_lines / _adventureTarget).clamp(0.0, 1.0)
+                      : _levelProgress),
               duration: const Duration(milliseconds: 500),
               curve: Curves.easeOutCubic,
               builder: (context, v, _) => LinearProgressIndicator(
@@ -2087,9 +2774,15 @@ class _GamePageState extends State<GamePage> with TickerProviderStateMixin {
       const Icon(Icons.emoji_events, size: 76, color: Color(0xFFFFDC3C)),
       Text('★' * stars + '☆' * (3 - stars),
           style: const TextStyle(fontSize: 44, color: Color(0xFFFFDC3C))),
-      const Text('Game Over!',
-          style: TextStyle(
+      Text(_adventureWon ? 'Level Complete! 🎉' : 'Game Over!',
+          style: const TextStyle(
               fontSize: 36, fontWeight: FontWeight.w900, color: Colors.white)),
+      if (_adventureWon)
+        const Text('+50 points bonus!',
+            style: TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.w800,
+                color: Color(0xFFFFDC3C))),
       const SizedBox(height: 14),
       Container(
         margin: const EdgeInsets.symmetric(horizontal: 32),
@@ -2099,13 +2792,14 @@ class _GamePageState extends State<GamePage> with TickerProviderStateMixin {
         child: Column(children: [
           _endRow('Score', '$_score'),
           _endRow('Best', '$_best'),
-          _endRow('Level', '$_level'),
+          _endRow('Level',
+              '${_adventureWon ? _adventureLevel - 1 : _effectiveLevel}'),
           _endRow('Lines popped', '$_lines'),
           _endRow('Moves', '$_moves'),
         ]),
       ),
       const SizedBox(height: 20),
-      if (!_secondChanceUsed)
+      if (!_secondChanceUsed && !_adventureWon)
         ElevatedButton.icon(
           onPressed: _secondChance,
           icon: const Icon(Icons.play_circle_fill),
@@ -2120,7 +2814,7 @@ class _GamePageState extends State<GamePage> with TickerProviderStateMixin {
         ),
       const SizedBox(height: 12),
       ElevatedButton(
-        onPressed: _newGame,
+        onPressed: () => _newGame(),
         style: ElevatedButton.styleFrom(
           backgroundColor: const Color(0xFF46D26E),
           foregroundColor: Colors.white,
@@ -2128,8 +2822,8 @@ class _GamePageState extends State<GamePage> with TickerProviderStateMixin {
           shape:
               RoundedRectangleBorder(borderRadius: BorderRadius.circular(26)),
         ),
-        child: const Text('Play Again',
-            style: TextStyle(fontSize: 22, fontWeight: FontWeight.w900)),
+        child: Text(_adventureWon ? 'Next Level ▶' : 'Play Again',
+            style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w900)),
       ),
       const SizedBox(height: 12),
       Row(mainAxisAlignment: MainAxisAlignment.center, children: [
@@ -2227,6 +2921,7 @@ class _GamePageState extends State<GamePage> with TickerProviderStateMixin {
                     Screen.game => _gameScreen(boardSize),
                     Screen.end => _endScreen(),
                     Screen.spin => _spinScreen(),
+                    Screen.moreGames => _moreGamesScreen(),
                   },
                 ),
               ),
@@ -2479,4 +3174,273 @@ class _WheelPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
+}
+
+/// Drawn logo art for each More Games app box. Original simple
+/// artwork per game, painted inside the glossy rounded box.
+class _MoreGameIconPainter extends CustomPainter {
+  _MoreGameIconPainter(this.kind);
+  final String kind;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final w = size.width, h = size.height;
+    Paint fill(Color c) => Paint()..color = c;
+    switch (kind) {
+      case 'snake':
+        // Coiled snake body with head, eyes, tongue and an apple.
+        final body = Paint()
+          ..color = const Color(0xFF14532D)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = w * 0.17
+          ..strokeCap = StrokeCap.round;
+        final path = Path()
+          ..moveTo(w * 0.22, h * 0.78)
+          ..cubicTo(w * 0.70, h * 0.82, w * 0.78, h * 0.60, w * 0.50, h * 0.56)
+          ..cubicTo(w * 0.26, h * 0.52, w * 0.28, h * 0.34, w * 0.52, h * 0.32);
+        canvas.drawPath(path, body);
+        final belly = Paint()
+          ..color = const Color(0xFFBBF7A0)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = w * 0.07
+          ..strokeCap = StrokeCap.round;
+        canvas.drawPath(path, belly);
+        canvas.drawCircle(Offset(w * 0.62, h * 0.30), w * 0.17,
+            fill(const Color(0xFF1E7A3C)));
+        canvas.drawCircle(
+            Offset(w * 0.57, h * 0.26), w * 0.045, fill(Colors.white));
+        canvas.drawCircle(
+            Offset(w * 0.68, h * 0.26), w * 0.045, fill(Colors.white));
+        canvas.drawCircle(
+            Offset(w * 0.57, h * 0.27), w * 0.022, fill(Colors.black));
+        canvas.drawCircle(
+            Offset(w * 0.68, h * 0.27), w * 0.022, fill(Colors.black));
+        final tongue = Paint()
+          ..color = const Color(0xFFFF5C5C)
+          ..strokeWidth = w * 0.035
+          ..strokeCap = StrokeCap.round;
+        canvas.drawLine(
+            Offset(w * 0.78, h * 0.33), Offset(w * 0.90, h * 0.30), tongue);
+        canvas.drawCircle(Offset(w * 0.82, h * 0.76), w * 0.11,
+            fill(const Color(0xFFFF5C5C)));
+        canvas.drawCircle(Offset(w * 0.78, h * 0.72), w * 0.035,
+            fill(Colors.white.withOpacity(0.8)));
+        break;
+      case 'mahjong':
+        // Cream mahjong tile with a pink bloom and green leaves.
+        final tile = RRect.fromRectAndRadius(
+            Rect.fromLTWH(w * 0.20, h * 0.12, w * 0.60, h * 0.76),
+            Radius.circular(w * 0.12));
+        canvas.drawRRect(
+            tile.shift(const Offset(0, 4)), fill(const Color(0xFF2E7D5B)));
+        canvas.drawRRect(tile, fill(const Color(0xFFFFF8EC)));
+        canvas.drawRRect(
+            tile,
+            Paint()
+              ..color = const Color(0xFFE7549B)
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = w * 0.035);
+        final centre = Offset(w * 0.50, h * 0.44);
+        for (var i = 0; i < 5; i++) {
+          final a = -pi / 2 + i * 2 * pi / 5;
+          canvas.drawCircle(
+              centre + Offset(cos(a) * w * 0.14, sin(a) * w * 0.14),
+              w * 0.11,
+              fill(const Color(0xFFFF8FC2)));
+        }
+        canvas.drawCircle(centre, w * 0.085, fill(const Color(0xFFFFDC3C)));
+        canvas.drawOval(
+            Rect.fromCenter(
+                center: Offset(w * 0.38, h * 0.72),
+                width: w * 0.26,
+                height: h * 0.11),
+            fill(const Color(0xFF46D26E)));
+        canvas.drawOval(
+            Rect.fromCenter(
+                center: Offset(w * 0.62, h * 0.72),
+                width: w * 0.26,
+                height: h * 0.11),
+            fill(const Color(0xFF2FA84F)));
+        break;
+      case 'sudoku':
+        // White sudoku grid, numbers and a golden star.
+        final board = RRect.fromRectAndRadius(
+            Rect.fromLTWH(w * 0.14, h * 0.14, w * 0.72, h * 0.72),
+            Radius.circular(w * 0.10));
+        canvas.drawRRect(board, fill(Colors.white));
+        final line = Paint()
+          ..color = const Color(0xFF8FA3E8)
+          ..strokeWidth = w * 0.022;
+        for (var i = 1; i < 3; i++) {
+          canvas.drawLine(Offset(w * (0.14 + 0.24 * i), h * 0.14),
+              Offset(w * (0.14 + 0.24 * i), h * 0.86), line);
+          canvas.drawLine(Offset(w * 0.14, h * (0.14 + 0.24 * i)),
+              Offset(w * 0.86, h * (0.14 + 0.24 * i)), line);
+        }
+        void number(String t, double x, double y, Color c) {
+          final tp = TextPainter(
+            text: TextSpan(
+                text: t,
+                style: TextStyle(
+                    fontSize: w * 0.20, fontWeight: FontWeight.w900, color: c)),
+            textDirection: TextDirection.ltr,
+          )..layout();
+          tp.paint(canvas, Offset(x * w - tp.width / 2, y * h - tp.height / 2));
+        }
+
+        number('1', 0.26, 0.26, const Color(0xFF1B2566));
+        number('2', 0.50, 0.26, const Color(0xFF1B2566));
+        number('6', 0.26, 0.74, const Color(0xFF1466D6));
+        number('9', 0.74, 0.74, const Color(0xFF1B2566));
+        // Golden star in the centre cell.
+        final star = Path();
+        final c = Offset(w * 0.50, h * 0.50);
+        for (var i = 0; i < 10; i++) {
+          final r = i.isEven ? w * 0.11 : w * 0.05;
+          final a = -pi / 2 + i * pi / 5;
+          final pt = c + Offset(cos(a) * r, sin(a) * r);
+          i == 0 ? star.moveTo(pt.dx, pt.dy) : star.lineTo(pt.dx, pt.dy);
+        }
+        star.close();
+        canvas.drawPath(star, fill(const Color(0xFFFFAA28)));
+        break;
+      case 'tea':
+        // Teacup with steam curls and a saucer.
+        final steam = Paint()
+          ..color = Colors.white.withOpacity(0.9)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = w * 0.045
+          ..strokeCap = StrokeCap.round;
+        for (final x in [0.38, 0.55]) {
+          final p = Path()
+            ..moveTo(w * x, h * 0.34)
+            ..cubicTo(w * (x - 0.08), h * 0.26, w * (x + 0.08), h * 0.22, w * x,
+                h * 0.13);
+          canvas.drawPath(p, steam);
+        }
+        final cup = Path()
+          ..moveTo(w * 0.20, h * 0.42)
+          ..lineTo(w * 0.72, h * 0.42)
+          ..cubicTo(w * 0.70, h * 0.68, w * 0.60, h * 0.78, w * 0.46, h * 0.78)
+          ..cubicTo(w * 0.32, h * 0.78, w * 0.22, h * 0.68, w * 0.20, h * 0.42)
+          ..close();
+        canvas.drawPath(cup, fill(Colors.white));
+        canvas.drawOval(
+            Rect.fromCenter(
+                center: Offset(w * 0.46, h * 0.42),
+                width: w * 0.52,
+                height: h * 0.10),
+            fill(const Color(0xFFB5651D)));
+        canvas.drawArc(
+            Rect.fromCenter(
+                center: Offset(w * 0.76, h * 0.56),
+                width: w * 0.24,
+                height: h * 0.26),
+            -pi / 2,
+            pi,
+            false,
+            Paint()
+              ..color = Colors.white
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = w * 0.07);
+        canvas.drawCircle(Offset(w * 0.46, h * 0.60), w * 0.075,
+            fill(const Color(0xFFE7549B)));
+        canvas.drawOval(
+            Rect.fromCenter(
+                center: Offset(w * 0.46, h * 0.86),
+                width: w * 0.66,
+                height: h * 0.09),
+            fill(Colors.white.withOpacity(0.85)));
+        break;
+      case 'reef':
+        // Pixel-style fish, bubbles and coral.
+        canvas.drawOval(
+            Rect.fromCenter(
+                center: Offset(w * 0.44, h * 0.48),
+                width: w * 0.58,
+                height: h * 0.36),
+            fill(const Color(0xFFFFAA28)));
+        final tail = Path()
+          ..moveTo(w * 0.68, h * 0.48)
+          ..lineTo(w * 0.90, h * 0.30)
+          ..lineTo(w * 0.90, h * 0.66)
+          ..close();
+        canvas.drawPath(tail, fill(const Color(0xFFFF7A59)));
+        canvas.drawCircle(
+            Offset(w * 0.30, h * 0.44), w * 0.055, fill(Colors.white));
+        canvas.drawCircle(
+            Offset(w * 0.30, h * 0.44), w * 0.028, fill(Colors.black));
+        for (final b in [
+          (0.24, 0.22, 0.05),
+          (0.36, 0.15, 0.035),
+          (0.78, 0.20, 0.045),
+        ]) {
+          canvas.drawCircle(Offset(w * b.$1, h * b.$2), w * b.$3,
+              fill(Colors.white.withOpacity(0.75)));
+        }
+        final coral = Paint()
+          ..color = const Color(0xFFFF5CA8)
+          ..strokeWidth = w * 0.07
+          ..strokeCap = StrokeCap.round;
+        canvas.drawLine(
+            Offset(w * 0.28, h * 0.90), Offset(w * 0.28, h * 0.72), coral);
+        canvas.drawLine(
+            Offset(w * 0.28, h * 0.80), Offset(w * 0.16, h * 0.70), coral);
+        canvas.drawLine(
+            Offset(w * 0.28, h * 0.78), Offset(w * 0.40, h * 0.68), coral);
+        canvas.drawLine(
+            Offset(w * 0.72, h * 0.90),
+            Offset(w * 0.72, h * 0.76),
+            Paint()
+              ..color = const Color(0xFFAA64FF)
+              ..strokeWidth = w * 0.07
+              ..strokeCap = StrokeCap.round);
+        break;
+      case 'bakery':
+        // Cupcake with pink frosting, cherry and bubbles.
+        final wrapper = Path()
+          ..moveTo(w * 0.26, h * 0.54)
+          ..lineTo(w * 0.74, h * 0.54)
+          ..lineTo(w * 0.66, h * 0.88)
+          ..lineTo(w * 0.34, h * 0.88)
+          ..close();
+        canvas.drawPath(wrapper, fill(const Color(0xFF8A4FFF)));
+        final stripe = Paint()
+          ..color = Colors.white.withOpacity(0.55)
+          ..strokeWidth = w * 0.035
+          ..strokeCap = StrokeCap.round;
+        for (final x in [0.40, 0.50, 0.60]) {
+          canvas.drawLine(Offset(w * x, h * 0.58),
+              Offset(w * (x + (x - 0.5) * 0.3), h * 0.84), stripe);
+        }
+        canvas.drawCircle(Offset(w * 0.34, h * 0.50), w * 0.15,
+            fill(const Color(0xFFFF8FC2)));
+        canvas.drawCircle(Offset(w * 0.66, h * 0.50), w * 0.15,
+            fill(const Color(0xFFFF8FC2)));
+        canvas.drawCircle(Offset(w * 0.50, h * 0.38), w * 0.19,
+            fill(const Color(0xFFFFB3D9)));
+        canvas.drawCircle(Offset(w * 0.50, h * 0.20), w * 0.085,
+            fill(const Color(0xFFFF5C5C)));
+        canvas.drawCircle(Offset(w * 0.47, h * 0.17), w * 0.028,
+            fill(Colors.white.withOpacity(0.85)));
+        for (final b in [(0.18, 0.24), (0.84, 0.30), (0.80, 0.14)]) {
+          canvas.drawCircle(Offset(w * b.$1, h * b.$2), w * 0.04,
+              fill(Colors.white.withOpacity(0.7)));
+        }
+        break;
+      default:
+        // Decorative bubbles/stars behind the theme emoji.
+        canvas.drawCircle(Offset(w * 0.22, h * 0.24), w * 0.10,
+            fill(Colors.white.withOpacity(0.35)));
+        canvas.drawCircle(Offset(w * 0.80, h * 0.20), w * 0.07,
+            fill(Colors.white.withOpacity(0.45)));
+        canvas.drawCircle(Offset(w * 0.78, h * 0.80), w * 0.12,
+            fill(Colors.white.withOpacity(0.28)));
+        canvas.drawCircle(Offset(w * 0.18, h * 0.82), w * 0.06,
+            fill(Colors.white.withOpacity(0.40)));
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _MoreGameIconPainter old) => old.kind != kind;
 }
