@@ -1,0 +1,6 @@
+{
+  "name": "Prism Pop",
+  "description": "Colorful 3D crystal block puzzle game with Adventure level map, Classic endless mode, daily rewards, spin wheel, power-ups, and smart hints.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

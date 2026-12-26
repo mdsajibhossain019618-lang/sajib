@@ -1,0 +1,262 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Fredoka", "Hind Siliguri", system-ui, sans-serif;
+  --font-body: "Plus Jakarta Sans", "Hind Siliguri", system-ui, sans-serif;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    min-height: 100dvh;
+    background-color: #19123B;
+    font-family: var(--font-body);
+    overscroll-behavior: none;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: var(--font-display);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Tactile 3D glossy buttons */
+.btn-3d {
+  transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1), filter 140ms ease, box-shadow 140ms ease;
+  will-change: transform;
+}
+.btn-3d:active:not(:disabled) {
+  transform: translateY(4px) scale(0.985);
+}
+.btn-3d:hover:not(:disabled) {
+  filter: brightness(1.06);
+}
+
+/* Screen entrance transition (0.2s–0.4s) */
+@keyframes screenIn {
+  0% {
+    opacity: 0;
+    transform: translateY(14px) scale(0.98);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+.animate-screen-in {
+  animation: screenIn 280ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* Splash logo bounce */
+@keyframes logoBounce {
+  0% {
+    opacity: 0;
+    transform: scale(0.62) translateY(-28px);
+  }
+  55% {
+    opacity: 1;
+    transform: scale(1.06) translateY(4px);
+  }
+  78% {
+    transform: scale(0.97) translateY(-2px);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+.animate-logo-bounce {
+  animation: logoBounce 760ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+/* Gentle Play button pulse */
+@keyframes gentlePulse {
+  0%, 100% {
+    transform: scale(1);
+  }
+  50% {
+    transform: scale(1.045);
+  }
+}
+.animate-gentle-pulse {
+  animation: gentlePulse 2.4s ease-in-out infinite;
+}
+
+/* Slow ambient crystal float */
+@keyframes driftSlow {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) rotate(0deg);
+  }
+  50% {
+    transform: translate3d(10px, -18px, 0) rotate(12deg);
+  }
+}
+@keyframes driftReverse {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) rotate(0deg);
+  }
+  50% {
+    transform: translate3d(-12px, 16px, 0) rotate(-14deg);
+  }
+}
+.animate-drift-slow {
+  animation: driftSlow 9s ease-in-out infinite;
+}
+.animate-drift-reverse {
+  animation: driftReverse 11s ease-in-out infinite;
+}
+
+/* Error / invalid placement shake */
+@keyframes boardShake {
+  0%, 100% { transform: translateX(0); }
+  20% { transform: translateX(-7px); }
+  40% { transform: translateX(7px); }
+  60% { transform: translateX(-5px); }
+  80% { transform: translateX(5px); }
+}
+.animate-shake {
+  animation: boardShake 320ms cubic-bezier(0.36, 0.07, 0.19, 0.97);
+}
+
+/* Star pop in win screen */
+@keyframes starPop {
+  0% {
+    opacity: 0;
+    transform: scale(0.2) rotate(-25deg);
+  }
+  65% {
+    opacity: 1;
+    transform: scale(1.22) rotate(6deg);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) rotate(0deg);
+  }
+}
+.animate-star-pop {
+  animation: starPop 460ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+/* Floating combo pop text */
+@keyframes floatUpFade {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, 10px) scale(0.75);
+  }
+  20% {
+    opacity: 1;
+    transform: translate(-50%, -8px) scale(1.12);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -68px) scale(0.95);
+  }
+}
+.animate-float-up {
+  animation: floatUpFade 950ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* Hand tutorial glide */
+@keyframes tutorialGlide {
+  0% {
+    opacity: 0;
+    transform: translate(0, 0) scale(0.9);
+  }
+  15% {
+    opacity: 1;
+    transform: translate(0, -6px) scale(1);
+  }
+  70% {
+    opacity: 1;
+    transform: translate(var(--dx, 0px), var(--dy, -160px)) scale(0.94);
+  }
+  88% {
+    opacity: 0;
+    transform: translate(var(--dx, 0px), var(--dy, -160px)) scale(0.85);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(0, 0) scale(0.9);
+  }
+}
+.animate-tutorial-hand {
+  animation: tutorialGlide 2.2s ease-in-out infinite;
+}
+
+/* Gloss shimmer sweep */
+@keyframes shimmerSweep {
+  0% { transform: translateX(-140%) skewX(-18deg); }
+  100% { transform: translateX(240%) skewX(-18deg); }
+}
+.gloss-sweep::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.28), transparent);
+  transform: translateX(-140%) skewX(-18deg);
+  animation: shimmerSweep 3.8s ease-in-out infinite;
+  pointer-events: none;
+}
+
+/* Cell clearing pop */
+@keyframes cellPop {
+  0% { transform: scale(1); opacity: 1; filter: brightness(1.4); }
+  45% { transform: scale(1.16); opacity: 0.9; filter: brightness(1.9); }
+  100% { transform: scale(0.1); opacity: 0; }
+}
+.animate-cell-pop {
+  animation: cellPop 320ms ease-out forwards;
+}
+
+/* Newly placed bounce */
+@keyframes cellLand {
+  0% { transform: scale(1.18); }
+  65% { transform: scale(0.95); }
+  100% { transform: scale(1); }
+}
+.animate-cell-land {
+  animation: cellLand 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Respect reduced motion and low-FX mode */
+@media (prefers-reduced-motion: reduce) {
+  .animate-drift-slow,
+  .animate-drift-reverse,
+  .animate-gentle-pulse,
+  .gloss-sweep::after {
+    animation: none !important;
+  }
+}
+.reduced-fx .animate-drift-slow,
+.reduced-fx .animate-drift-reverse,
+.reduced-fx .gloss-sweep::after {
+  animation: none !important;
+}
+
+/* Safe area bottom padding for notched phones */
+.safe-top {
+  padding-top: max(12px, env(safe-area-inset-top));
+}
+.safe-bottom {
+  padding-bottom: max(10px, env(safe-area-inset-bottom));
+}
+
+/* Custom sleek scrollbar for Level Map & More Games */
+.prism-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+.prism-scroll::-webkit-scrollbar-track {
+  background: rgba(255, 255, 255, 0.05);
+  border-radius: 999px;
+}
+.prism-scroll::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.24);
+  border-radius: 999px;
+}
