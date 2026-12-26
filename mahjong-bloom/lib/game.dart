@@ -1,6 +1,6 @@
-// Mahjong Bloom game orchestrator with modular UI screens (Step 2 UI/UX upgrade).
-// Preserves all AdMob IDs/logic, Firebase events, FCM push, More Games and
-// pure-Dart solvable board generation from lib/mahjong.dart.
+// Mahjong Bloom UI: splash, home, how-to-play, more-games, layered
+// mahjong board, win/lose end screens. Ivory / jade / rose-gold
+// garden theme, glossy tiles, staggered entrance, glow, particles.
 import 'dart:async';
 import 'dart:math';
 
@@ -12,13 +12,42 @@ import 'package:url_launcher/url_launcher.dart';
 import 'ads.dart';
 import 'backend.dart';
 import 'mahjong.dart';
+import 'more_games.dart';
 import 'push.dart';
-import 'ui/bloom_theme.dart';
-import 'ui/bloom_widgets.dart';
-import 'ui/home_view.dart';
-import 'ui/how_to_view.dart';
-import 'ui/more_games_view.dart';
-import 'ui/settings_sheet.dart';
+
+const _jade = Color(0xFF0E7A5F);
+const _deepJade = Color(0xFF07332E);
+const _ivory = Color(0xFFFFF8E7);
+const _roseGold = Color(0xFFE8917C);
+const _pink = Color(0xFFF472A0);
+const _gold = Color(0xFFFFC440);
+
+const _faceColors = <Color>[
+  Color(0xFFF472A0),
+  Color(0xFFE7549B),
+  Color(0xFFF59A00),
+  Color(0xFFFF8FC2),
+  Color(0xFF2FA84F),
+  Color(0xFF0E8C5F),
+  Color(0xFF7A5CFF),
+  Color(0xFFF5A623),
+  Color(0xFFFF8FA3),
+  Color(0xFF8A4FFF),
+  Color(0xFFE63950),
+  Color(0xFFC2185B),
+  Color(0xFF3D5AFE),
+  Color(0xFFFFB300),
+  Color(0xFF00B8D4),
+  Color(0xFFFF8F00),
+  Color(0xFFD64550),
+  Color(0xFF26A69A),
+  Color(0xFFFDD835),
+  Color(0xFFFB8C00),
+  Color(0xFF7CB342),
+  Color(0xFF5E35B1),
+  Color(0xFF43A047),
+  Color(0xFFF48FB1),
+];
 
 enum _Screen { splash, home, howTo, moreGames, playing }
 
@@ -29,14 +58,12 @@ class GamePage extends StatefulWidget {
 }
 
 class _GamePageState extends State<GamePage>
-    with TickerProviderStateMixin, WidgetsBindingObserver {
+    with WidgetsBindingObserver, TickerProviderStateMixin {
   _Screen _screen = _Screen.splash;
   SharedPreferences? _prefs;
   bool _musicOn = true;
   bool _soundOn = true;
   bool _inForeground = true;
-  bool _paused = false;
-
   final AudioPlayer _music = AudioPlayer();
   final List<AudioPlayer> _sfxPool = List.generate(4, (_) => AudioPlayer());
   int _sfxNext = 0;
@@ -58,35 +85,27 @@ class _GamePageState extends State<GamePage>
   int? _selectedId;
   Set<int> _hintIds = {};
   Set<int> _vanishing = {};
-  final List<(int, int, int)> _history = []; // (tileA, tileB, pointsEarned)
+  final List<(int, int)> _history = []; // removed pairs, for Undo
   bool _ended = false;
   bool _won = false;
   String _loseReason = '';
   bool _secondChanceUsed = false;
   bool _adBusy = false;
   bool _noMovesDialogOpen = false;
-  int _sessionEpoch = 0; // invalidates delayed match callbacks on reset/exit
   Timer? _timer;
   final List<({int id, String text, double x, double y})> _popups = [];
   int _popupSeq = 0;
 
   late final AnimationController _boardAnim = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 650),
-  );
+      vsync: this, duration: const Duration(milliseconds: 700));
   late final AnimationController _shakeAnim = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 300),
-  );
+      vsync: this, duration: const Duration(milliseconds: 320));
   int? _shakeId;
   late final AnimationController _pulseAnim = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 700),
-  );
+      vsync: this, duration: const Duration(milliseconds: 700))
+    ..repeat(reverse: true);
   late final AnimationController _confettiAnim = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 2600),
-  );
+      vsync: this, duration: const Duration(milliseconds: 2600));
 
   @override
   void initState() {
@@ -94,62 +113,38 @@ class _GamePageState extends State<GamePage>
     WidgetsBinding.instance.addObserver(this);
     PushService.instance.foregroundMessage.addListener(_onPush);
     _loadPrefs();
-    Future.delayed(const Duration(milliseconds: 1700), () {
+    Future.delayed(const Duration(milliseconds: 1900), () {
       if (mounted && _screen == _Screen.splash) {
         setState(() => _screen = _Screen.home);
       }
     });
   }
 
-  void _syncPulseState() {
-    final shouldPulse =
-        _screen == _Screen.playing && (_selectedId != null || _hintIds.isNotEmpty);
-    if (shouldPulse) {
-      if (!_pulseAnim.isAnimating) _pulseAnim.repeat(reverse: true);
-    } else if (_pulseAnim.isAnimating) {
-      _pulseAnim.stop();
-      _pulseAnim.value = 0;
-    }
-  }
-
-  void _pauseAllAudio() {
-    _music.pause();
-    for (final p in _sfxPool) {
-      p.pause();
-    }
-  }
-
-  void _resumeMusicIfAllowed() {
-    if (_musicOn && _inForeground && !_adBusy && !_paused) {
-      _music.play();
-    }
-  }
-
   void _onPush() {
     final msg = PushService.instance.foregroundMessage.value;
     if (msg == null || !mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          pushToastText(
-            title: msg.notification?.title,
-            body: msg.notification?.body,
-            data: msg.data,
-          ),
-        ),
-        behavior: SnackBarBehavior.floating,
-      ),
-    );
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: Text(pushToastText(
+          title: msg.notification?.title,
+          body: msg.notification?.body,
+          data: msg.data)),
+      behavior: SnackBarBehavior.floating,
+    ));
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    // Background/inactive: music AND sfx stop. Resume music only if
+    // the music toggle is on. Timer pauses too (fair play).
     if (state == AppLifecycleState.resumed) {
       _inForeground = true;
-      _resumeMusicIfAllowed();
+      if (_musicOn) _music.play();
     } else {
       _inForeground = false;
-      _pauseAllAudio();
+      _music.pause();
+      for (final p in _sfxPool) {
+        p.pause();
+      }
     }
   }
 
@@ -180,15 +175,13 @@ class _GamePageState extends State<GamePage>
       _bestLevel = prefs.getInt('best_level') ?? 1;
       _selectedLevel = _bestLevel;
     });
-    PushService.instance.updateProfile({
-      'bestScore': _bestScore,
-      'bestLevel': _bestLevel,
-    });
+    PushService.instance
+        .updateProfile({'bestScore': _bestScore, 'bestLevel': _bestLevel});
     try {
       await _music.setAsset('assets/audio/music.wav');
       await _music.setLoopMode(LoopMode.one);
       await _music.setVolume(0.32);
-      _resumeMusicIfAllowed();
+      if (_musicOn && _inForeground) await _music.play();
     } catch (_) {}
   }
 
@@ -202,7 +195,7 @@ class _GamePageState extends State<GamePage>
   }
 
   void _playSfx(String name) {
-    if (!_soundOn || !_inForeground || _adBusy) return;
+    if (!_soundOn || !_inForeground) return;
     final player = _sfxPool[_sfxNext++ % _sfxPool.length];
     () async {
       try {
@@ -215,8 +208,8 @@ class _GamePageState extends State<GamePage>
 
   void _toggleMusic() {
     setState(() => _musicOn = !_musicOn);
-    if (_musicOn) {
-      _resumeMusicIfAllowed();
+    if (_musicOn && _inForeground) {
+      _music.play();
     } else {
       _music.pause();
     }
@@ -235,53 +228,13 @@ class _GamePageState extends State<GamePage>
     _savePrefs();
   }
 
-  Future<void> _confirmResetProgress() async {
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: BloomColors.surfaceJade,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
-        title: const Text(
-          'Reset Progress?',
-          style: TextStyle(color: BloomColors.ivory, fontWeight: FontWeight.w800),
-        ),
-        content: const Text(
-          'This clears your saved best score and max level on this device.',
-          style: TextStyle(color: Colors.white70),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel', style: TextStyle(color: Colors.white70)),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(backgroundColor: BloomColors.pink),
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Reset'),
-          ),
-        ],
-      ),
-    );
-    if (ok == true && mounted) {
-      setState(() {
-        _bestScore = 0;
-        _bestLevel = 1;
-        _selectedLevel = 1;
-      });
-      await _savePrefs();
-      _toast('Progress reset.');
-    }
-  }
-
   // ---------------- game flow ----------------
 
   void _startLevel(int level) {
     final board = buildBoard(level);
     _timer?.cancel();
-    _sessionEpoch++;
     setState(() {
       _screen = _Screen.playing;
-      _paused = false;
       _level = level;
       _selectedLevel = level;
       _tiles = board.tiles;
@@ -300,148 +253,59 @@ class _GamePageState extends State<GamePage>
       _won = false;
       _loseReason = '';
       _secondChanceUsed = false;
-      _noMovesDialogOpen = false;
       _popups.clear();
     });
-    _syncPulseState();
-    _resumeMusicIfAllowed();
     _boardAnim.forward(from: 0);
     _playSfx('levelup');
     Backend.instance.log('game_start', {'level': level});
     _timer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (!mounted ||
-          _ended ||
-          _paused ||
-          _noMovesDialogOpen ||
-          !_inForeground ||
-          _adBusy) {
-        return;
-      }
+      if (!mounted || _ended || !_inForeground || _adBusy) return;
       setState(() => _secondsLeft--);
       if (_secondsLeft <= 5 && _secondsLeft > 0) _playSfx('click');
       if (_secondsLeft <= 0) _lose('Time up! The garden gate closed.');
     });
   }
 
-  void _goHomeImmediate() {
-    _sessionEpoch++;
-    _timer?.cancel();
-    setState(() {
-      _screen = _Screen.home;
-      _paused = false;
-    });
-    _syncPulseState();
-    _resumeMusicIfAllowed();
-  }
-
-  Future<void> _confirmExitToHome() async {
-    if (_ended) {
-      _playSfx('click');
-      _goHomeImmediate();
-      return;
-    }
-    setState(() => _paused = true);
-    final leave = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: BloomColors.surfaceJade,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
-        title: Text(
-          'Leave Level $_level?',
-          style: TextStyle(color: BloomColors.ivory, fontWeight: FontWeight.w800),
-        ),
-        content: const Text(
-          'Your current board progress will be lost if you return Home.',
-          style: TextStyle(color: Colors.white70),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Keep Playing',
-                style: TextStyle(color: BloomColors.gold)),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(backgroundColor: BloomColors.pink),
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Home'),
-          ),
-        ],
-      ),
-    );
-    if (!mounted) return;
-    if (leave == true) {
-      _playSfx('click');
-      _goHomeImmediate();
-    } else {
-      setState(() => _paused = false);
-    }
-  }
-
-  void _togglePause() {
-    if (_ended || _adBusy) return;
-    _playSfx('click');
-    setState(() => _paused = !_paused);
-    if (_paused) {
-      _pauseAllAudio();
-    } else {
-      _resumeMusicIfAllowed();
-    }
-  }
-
   void _lose(String reason) {
     if (_ended) return;
-    _timer?.cancel();
     setState(() {
       _ended = true;
       _won = false;
-      _paused = false;
       _loseReason = reason;
     });
-    _syncPulseState();
     _playSfx('lose');
-    Backend.instance.log(
-      'game_end',
-      {'level': _level, 'score': _score, 'result': 'lose'},
-    );
+    Backend.instance
+        .log('game_end', {'level': _level, 'score': _score, 'result': 'lose'});
   }
 
   void _win() {
-    if (_ended) return;
-    _timer?.cancel();
     final bonus = _secondsLeft * 10 + _hearts * 250;
     setState(() {
       _score += bonus;
       _ended = true;
       _won = true;
-      _paused = false;
     });
-    _syncPulseState();
     if (_score > _bestScore) _bestScore = _score;
     if (_level + 1 > _bestLevel) _bestLevel = _level + 1;
     _savePrefs();
-    PushService.instance.updateProfile({
-      'bestScore': _bestScore,
-      'bestLevel': _bestLevel,
-    });
+    PushService.instance
+        .updateProfile({'bestScore': _bestScore, 'bestLevel': _bestLevel});
     _confettiAnim.forward(from: 0);
     _playSfx('win');
-    Backend.instance.log(
-      'game_end',
-      {'level': _level, 'score': _score, 'result': 'win'},
-    );
+    Backend.instance
+        .log('game_end', {'level': _level, 'score': _score, 'result': 'win'});
     Backend.instance.log('level_up', {'level': _level + 1});
   }
 
   void _nextLevel() {
     _playSfx('click');
     final next = _level + 1;
+    // Interstitial every 10 levels (after clearing 10, 20, 30...).
     if (_level % 10 == 0) {
       setState(() => _adBusy = true);
-      _pauseAllAudio();
       Ads.instance.showInterstitial(() {
         if (!mounted) return;
         setState(() => _adBusy = false);
-        _resumeMusicIfAllowed();
         _startLevel(next);
       });
     } else {
@@ -455,48 +319,38 @@ class _GamePageState extends State<GamePage>
   }
 
   void _onTileTap(Tile tile) {
-    if (_ended || _paused || _adBusy || tile.removed || _vanishing.isNotEmpty) {
-      return;
-    }
+    if (_ended || _adBusy || tile.removed || _vanishing.isNotEmpty) return;
     if (!isFree(tile, _tiles)) {
       _shake(tile.id);
       _playSfx('wrong');
-      _toast('Blocked tile — free tiles only!');
+      _toast('That tile is blocked — free tiles only!');
       return;
     }
-    Tile? selected;
-    if (_selectedId != null) {
-      for (final t in _tiles) {
-        if (t.id == _selectedId && !t.removed) {
-          selected = t;
-          break;
-        }
-      }
-    }
+    final selected = _selectedId == null
+        ? null
+        : _tiles.firstWhere((t) => t.id == _selectedId);
     if (selected == null) {
       setState(() {
         _selectedId = tile.id;
         _hintIds = {};
       });
-      _syncPulseState();
       _playSfx('select');
       return;
     }
     if (selected.id == tile.id) {
       setState(() => _selectedId = null);
-      _syncPulseState();
       _playSfx('click');
       return;
     }
     if (selected.face == tile.face) {
       _matchPair(selected, tile);
     } else {
+      // Wrong match: lose a heart, combo resets.
       setState(() {
         _selectedId = null;
         _combo = 0;
         _hearts--;
       });
-      _syncPulseState();
       _shake(tile.id);
       _shake(selected.id);
       _playSfx('wrong');
@@ -509,7 +363,6 @@ class _GamePageState extends State<GamePage>
   }
 
   void _matchPair(Tile a, Tile b) {
-    final epoch = _sessionEpoch;
     final now = DateTime.now();
     final sinceLast = _lastMatchAt == null
         ? 99.0
@@ -522,27 +375,27 @@ class _GamePageState extends State<GamePage>
       _combo = combo;
       _vanishing = {a.id, b.id};
     });
-    _syncPulseState();
     _playSfx('match');
-    Future.delayed(const Duration(milliseconds: 360), () {
-      if (!mounted || epoch != _sessionEpoch) return;
+    // Score lands AFTER the vanish animation, with a popup.
+    Future.delayed(const Duration(milliseconds: 380), () {
+      if (!mounted) return;
       final gained = comboScore(combo);
       setState(() {
         a.removed = true;
         b.removed = true;
         _vanishing = {};
-        _history.add((a.id, b.id, gained));
+        _history.add((a.id, b.id));
         _pairsLeft--;
         _score += gained;
         _popups.add((
           id: _popupSeq++,
-          text: combo > 1 ? '+$gained  x$combo' : '+$gained',
+          text: combo > 1 ? '+$gained  COMBO x$combo' : '+$gained',
           x: (a.pos.x + b.pos.x) / 2,
           y: (a.pos.y + b.pos.y) / 2,
         ));
       });
-      Future.delayed(const Duration(milliseconds: 850), () {
-        if (mounted && epoch == _sessionEpoch) {
+      Future.delayed(const Duration(milliseconds: 900), () {
+        if (mounted) {
           setState(() => _popups.removeWhere((p) => p.id < _popupSeq - 2));
         }
       });
@@ -561,16 +414,14 @@ class _GamePageState extends State<GamePage>
       context: context,
       barrierDismissible: false,
       builder: (ctx) => AlertDialog(
-        backgroundColor: BloomColors.surfaceJade,
+        backgroundColor: const Color(0xFF0B4A3E),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
-        title: const Text(
-          'No moves left',
-          style: TextStyle(color: BloomColors.ivory, fontWeight: FontWeight.w800),
-        ),
+        title: const Text('No moves left 🌿',
+            style: TextStyle(color: _ivory, fontWeight: FontWeight.w800)),
         content: const Text(
-          'No free pair remains. Watch a short ad to shuffle remaining tiles (guaranteed solvable), or give up.',
-          style: TextStyle(color: Colors.white70),
-        ),
+            'No free pair remains. Watch a short ad to shuffle the '
+            'remaining tiles (the board stays solvable), or give up.',
+            style: TextStyle(color: Colors.white70)),
         actions: [
           TextButton(
             onPressed: () {
@@ -578,10 +429,10 @@ class _GamePageState extends State<GamePage>
               _noMovesDialogOpen = false;
               _lose('No moves left.');
             },
-            child: const Text('Give up', style: TextStyle(color: BloomColors.roseGold)),
+            child: const Text('Give up', style: TextStyle(color: _roseGold)),
           ),
           FilledButton(
-            style: FilledButton.styleFrom(backgroundColor: BloomColors.pink),
+            style: FilledButton.styleFrom(backgroundColor: _pink),
             onPressed: () {
               Navigator.pop(ctx);
               _noMovesDialogOpen = false;
@@ -596,16 +447,15 @@ class _GamePageState extends State<GamePage>
 
   void _toast(String msg) {
     ScaffoldMessenger.of(context).hideCurrentSnackBar();
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(msg),
-        duration: const Duration(milliseconds: 1400),
-        behavior: SnackBarBehavior.floating,
-        backgroundColor: BloomColors.surfaceJade,
-      ),
-    );
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: Text(msg),
+      duration: const Duration(milliseconds: 1400),
+      behavior: SnackBarBehavior.floating,
+      backgroundColor: const Color(0xFF0B4A3E),
+    ));
   }
 
+  /// Rewarded TEST ad power-ups: hint / shuffle / undo / +30s.
   void _powerUp(String kind) {
     if (_ended || _adBusy) return;
     if (kind == 'undo' && _history.isEmpty) {
@@ -613,12 +463,10 @@ class _GamePageState extends State<GamePage>
       return;
     }
     setState(() => _adBusy = true);
-    _pauseAllAudio();
     Ads.instance.showRewarded(
       onReward: () {
         if (!mounted) return;
         setState(() => _adBusy = false);
-        _resumeMusicIfAllowed();
         Backend.instance.log('powerup', {'kind': kind, 'level': _level});
         switch (kind) {
           case 'hint':
@@ -627,7 +475,6 @@ class _GamePageState extends State<GamePage>
               _toast('No free pair — try Shuffle!');
             } else {
               setState(() => _hintIds = {pairs.first.$1.id, pairs.first.$2.id});
-              _syncPulseState();
               _playSfx('hint');
             }
           case 'shuffle':
@@ -636,17 +483,15 @@ class _GamePageState extends State<GamePage>
               _selectedId = null;
               _hintIds = {};
             });
-            _syncPulseState();
             _boardAnim.forward(from: 0);
             _playSfx('shuffle');
             _toast('Shuffled — still solvable!');
           case 'undo':
-            final (ai, bi, gained) = _history.removeLast();
+            final (ai, bi) = _history.removeLast();
             setState(() {
               _tiles[ai].removed = false;
               _tiles[bi].removed = false;
               _pairsLeft++;
-              _score = max(0, _score - gained);
               _combo = 0;
             });
             _playSfx('select');
@@ -659,7 +504,6 @@ class _GamePageState extends State<GamePage>
       onUnavailable: () {
         if (!mounted) return;
         setState(() => _adBusy = false);
-        _resumeMusicIfAllowed();
         _toast('Ad not ready — check internet and try again.');
       },
     );
@@ -668,7 +512,6 @@ class _GamePageState extends State<GamePage>
   void _secondChance() {
     if (_secondChanceUsed || _adBusy) return;
     setState(() => _adBusy = true);
-    _pauseAllAudio();
     Ads.instance.showRewarded(
       onReward: () {
         if (!mounted) return;
@@ -676,28 +519,12 @@ class _GamePageState extends State<GamePage>
           _adBusy = false;
           _secondChanceUsed = true;
           _ended = false;
-          _paused = false;
           _hearts = max(_hearts, 2);
           _secondsLeft += 45;
         });
-        _resumeMusicIfAllowed();
         _playSfx('levelup');
         _toast('Second chance! +45s, hearts restored.');
         Backend.instance.log('second_chance', {'level': _level});
-        _timer?.cancel();
-        _timer = Timer.periodic(const Duration(seconds: 1), (_) {
-          if (!mounted ||
-              _ended ||
-              _paused ||
-              _noMovesDialogOpen ||
-              !_inForeground ||
-              _adBusy) {
-            return;
-          }
-          setState(() => _secondsLeft--);
-          if (_secondsLeft <= 5 && _secondsLeft > 0) _playSfx('click');
-          if (_secondsLeft <= 0) _lose('Time up! The garden gate closed.');
-        });
         if (availablePairs(_tiles).isEmpty && _pairsLeft > 0) {
           _showNoMoves();
         }
@@ -705,7 +532,6 @@ class _GamePageState extends State<GamePage>
       onUnavailable: () {
         if (!mounted) return;
         setState(() => _adBusy = false);
-        _resumeMusicIfAllowed();
         _toast('Ad not ready — check internet and try again.');
       },
     );
@@ -718,88 +544,20 @@ class _GamePageState extends State<GamePage>
     return Scaffold(
       body: Stack(
         children: [
-          const Positioned.fill(child: GardenBackground()),
+          const _GardenBackground(),
           SafeArea(
             child: Column(
               children: [
                 Expanded(
-                  child: AnimatedSwitcher(
-                    duration: const Duration(milliseconds: 240),
-                    child: switch (_screen) {
-                      _Screen.splash => _splash(),
-                      _Screen.home => HomeView(
-                          key: const ValueKey('home'),
-                          bestScore: _bestScore,
-                          bestLevel: _bestLevel,
-                          selectedLevel: _selectedLevel,
-                          musicOn: _musicOn,
-                          soundOn: _soundOn,
-                          onLevelChanged: (lvl) {
-                            setState(() => _selectedLevel = lvl);
-                            _playSfx('click');
-                          },
-                          onPlay: () => _startLevel(_selectedLevel),
-                          onOpenHowTo: () {
-                            _playSfx('click');
-                            setState(() => _screen = _Screen.howTo);
-                          },
-                          onOpenMoreGames: () {
-                            _playSfx('click');
-                            Backend.instance.log('more_games_open');
-                            setState(() => _screen = _Screen.moreGames);
-                          },
-                          onOpenSettings: () {
-                            _playSfx('click');
-                            SettingsSheet.show(
-                              context,
-                              musicOn: _musicOn,
-                              soundOn: _soundOn,
-                              bestScore: _bestScore,
-                              bestLevel: _bestLevel,
-                              onToggleMusic: _toggleMusic,
-                              onToggleSound: _toggleSound,
-                              onResetProgress: _confirmResetProgress,
-                            );
-                          },
-                          onToggleMusic: _toggleMusic,
-                          onToggleSound: _toggleSound,
-                        ),
-                      _Screen.howTo => HowToView(
-                          key: const ValueKey('howto'),
-                          onBack: () {
-                            _playSfx('click');
-                            setState(() => _screen = _Screen.home);
-                          },
-                          onPlayNow: () => _startLevel(_selectedLevel),
-                        ),
-                      _Screen.moreGames => MoreGamesView(
-                          key: const ValueKey('moregames'),
-                          onBack: () {
-                            _playSfx('click');
-                            setState(() => _screen = _Screen.home);
-                          },
-                          onTapGame: (game) async {
-                            _playSfx('click');
-                            Backend.instance.log('more_game_tap', {
-                              'game': game.name,
-                              'package': game.packageId,
-                            });
-                            final uri = Uri.parse(game.storeUrl);
-                            try {
-                              await launchUrl(
-                                uri,
-                                mode: LaunchMode.externalApplication,
-                              );
-                            } catch (_) {
-                              _toast('Could not open the store link.');
-                            }
-                          },
-                        ),
-                      _Screen.playing => _gameScreen(),
-                    },
-                  ),
+                  child: switch (_screen) {
+                    _Screen.splash => _splash(),
+                    _Screen.home => _home(),
+                    _Screen.howTo => _howTo(),
+                    _Screen.moreGames => _moreGames(),
+                    _Screen.playing => _gameScreen(),
+                  },
                 ),
-                // Fixed reserved banner space (never overlaps gameplay buttons).
+                // Fixed banner: reserved space, never blocks play.
                 const BannerAdBox(),
               ],
             ),
@@ -811,15 +569,11 @@ class _GamePageState extends State<GamePage>
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    CircularProgressIndicator(color: BloomColors.gold),
+                    CircularProgressIndicator(color: _gold),
                     SizedBox(height: 14),
-                    Text(
-                      'Loading ad…',
-                      style: TextStyle(
-                        color: Colors.white,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
+                    Text('Loading ad…',
+                        style: TextStyle(
+                            color: Colors.white, fontWeight: FontWeight.w700)),
                   ],
                 ),
               ),
@@ -829,40 +583,461 @@ class _GamePageState extends State<GamePage>
     );
   }
 
+  Widget _logo(double size) {
+    return Container(
+      width: size,
+      height: size,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(size * 0.24),
+        boxShadow: [
+          BoxShadow(
+              color: _pink.withOpacity(0.45),
+              blurRadius: 34,
+              spreadRadius: 2,
+              offset: const Offset(0, 12)),
+          BoxShadow(
+              color: Colors.black.withOpacity(0.35),
+              blurRadius: 18,
+              offset: const Offset(0, 8)),
+        ],
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(size * 0.24),
+        child: Image.asset('assets/logo.png', fit: BoxFit.cover),
+      ),
+    );
+  }
+
+  Widget _title(double fontSize) {
+    return ShaderMask(
+      shaderCallback: (r) => const LinearGradient(
+        colors: [Color(0xFFFFF3D6), _gold, _roseGold, _pink],
+      ).createShader(r),
+      child: Text(
+        'Mahjong Bloom',
+        textAlign: TextAlign.center,
+        style: TextStyle(
+          fontSize: fontSize,
+          fontWeight: FontWeight.w900,
+          color: Colors.white,
+          letterSpacing: 0.5,
+          shadows: const [Shadow(color: Colors.black45, blurRadius: 8)],
+        ),
+      ),
+    );
+  }
+
   Widget _splash() {
     return Center(
-      key: const ValueKey('splash'),
       child: TweenAnimationBuilder<double>(
         tween: Tween(begin: 0, end: 1),
-        duration: const Duration(milliseconds: 800),
+        duration: const Duration(milliseconds: 900),
         curve: Curves.easeOutBack,
         builder: (_, v, child) => Opacity(
           opacity: v.clamp(0, 1),
-          child: Transform.scale(scale: 0.74 + 0.26 * v, child: child),
+          child: Transform.scale(scale: 0.7 + 0.3 * v, child: child),
         ),
-        child: const Column(
+        child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            BloomLogo(size: 168),
-            SizedBox(height: 22),
-            BloomTitle(fontSize: 38),
-            SizedBox(height: 8),
-            Text(
-              'Match the garden tiles',
-              style: TextStyle(color: Colors.white70, fontSize: 15),
-            ),
-            SizedBox(height: 26),
-            SizedBox(
-              width: 132,
+            _logo(190),
+            const SizedBox(height: 26),
+            _title(42),
+            const SizedBox(height: 8),
+            const Text('Match the garden tiles 🌸',
+                style: TextStyle(color: Colors.white70, fontSize: 16)),
+            const SizedBox(height: 30),
+            const SizedBox(
+              width: 130,
               child: LinearProgressIndicator(
-                color: BloomColors.gold,
+                color: _gold,
                 backgroundColor: Colors.white24,
-                minHeight: 5,
+                minHeight: 6,
               ),
             ),
           ],
         ),
       ),
+    );
+  }
+
+  Widget _glossyButton({
+    required String label,
+    required IconData icon,
+    required VoidCallback onTap,
+    List<Color> colors = const [_pink, Color(0xFFC2185B)],
+    double fontSize = 20,
+  }) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 34, vertical: 16),
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+              colors: colors,
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight),
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(color: Colors.white.withOpacity(0.55), width: 1.5),
+          boxShadow: [
+            BoxShadow(
+                color: colors.last.withOpacity(0.55),
+                blurRadius: 22,
+                offset: const Offset(0, 9)),
+          ],
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, color: Colors.white, size: fontSize + 6),
+            const SizedBox(width: 10),
+            Text(label,
+                style: TextStyle(
+                    color: Colors.white,
+                    fontSize: fontSize,
+                    fontWeight: FontWeight.w900,
+                    letterSpacing: 0.4)),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _chip(IconData icon, String text) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+      decoration: BoxDecoration(
+        color: Colors.white.withOpacity(0.13),
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: Colors.white.withOpacity(0.3)),
+      ),
+      child: Row(mainAxisSize: MainAxisSize.min, children: [
+        Icon(icon, color: _gold, size: 18),
+        const SizedBox(width: 6),
+        Text(text,
+            style: const TextStyle(
+                color: Colors.white, fontWeight: FontWeight.w800)),
+      ]),
+    );
+  }
+
+  Widget _togglePill(IconData onIcon, IconData offIcon, String label, bool on,
+      VoidCallback onTap) {
+    return GestureDetector(
+      onTap: onTap,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 250),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+              colors: on
+                  ? const [_jade, Color(0xFF12A37E)]
+                  : const [Color(0xFF546E7A), Color(0xFF37474F)]),
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(color: Colors.white.withOpacity(0.4)),
+          boxShadow: [
+            BoxShadow(
+                color: Colors.black.withOpacity(0.3),
+                blurRadius: 10,
+                offset: const Offset(0, 4))
+          ],
+        ),
+        child: Row(mainAxisSize: MainAxisSize.min, children: [
+          Icon(on ? onIcon : offIcon, color: Colors.white, size: 20),
+          const SizedBox(width: 7),
+          Text('$label ${on ? 'ON' : 'OFF'}',
+              style: const TextStyle(
+                  color: Colors.white, fontWeight: FontWeight.w800)),
+        ]),
+      ),
+    );
+  }
+
+  Widget _home() {
+    return SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(22, 18, 22, 18),
+      child: Column(
+        children: [
+          TweenAnimationBuilder<double>(
+            tween: Tween(begin: 0, end: 1),
+            duration: const Duration(milliseconds: 650),
+            curve: Curves.easeOutBack,
+            builder: (_, v, child) =>
+                Transform.scale(scale: 0.8 + 0.2 * v.clamp(0, 1), child: child),
+            child: _logo(158),
+          ),
+          const SizedBox(height: 16),
+          _title(40),
+          const SizedBox(height: 6),
+          const Text('Free tiles only • match pairs • bloom combo 🌸',
+              textAlign: TextAlign.center,
+              style: TextStyle(color: Colors.white70, fontSize: 14.5)),
+          const SizedBox(height: 16),
+          Wrap(
+              spacing: 10,
+              runSpacing: 10,
+              alignment: WrapAlignment.center,
+              children: [
+                _chip(Icons.emoji_events, 'Best $_bestScore'),
+                _chip(Icons.flag, 'Level $_bestLevel'),
+              ]),
+          const SizedBox(height: 22),
+          // Level select / stepper (unlimited levels).
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: Colors.white.withOpacity(0.12),
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(color: Colors.white.withOpacity(0.3)),
+            ),
+            child: Row(mainAxisSize: MainAxisSize.min, children: [
+              _stepBtn(Icons.remove, () {
+                if (_selectedLevel > 1) {
+                  setState(() => _selectedLevel--);
+                  _playSfx('click');
+                }
+              }),
+              SizedBox(
+                width: 118,
+                child: Text('LEVEL $_selectedLevel',
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 19,
+                        fontWeight: FontWeight.w900)),
+              ),
+              _stepBtn(Icons.add, () {
+                setState(() => _selectedLevel++);
+                _playSfx('click');
+              }),
+            ]),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            '${specForLevel(_selectedLevel).pairs} pairs • '
+            '${specForLevel(_selectedLevel).seconds}s • '
+            '${specForLevel(_selectedLevel).faceKinds} tile kinds',
+            style: const TextStyle(color: Colors.white60, fontSize: 13),
+          ),
+          const SizedBox(height: 20),
+          _glossyButton(
+            label: 'PLAY',
+            icon: Icons.play_arrow_rounded,
+            fontSize: 26,
+            onTap: () => _startLevel(_selectedLevel),
+          ),
+          const SizedBox(height: 18),
+          Wrap(
+              spacing: 12,
+              runSpacing: 12,
+              alignment: WrapAlignment.center,
+              children: [
+                _glossyButton(
+                  label: 'How to Play',
+                  icon: Icons.menu_book_rounded,
+                  fontSize: 16,
+                  colors: const [Color(0xFF12A37E), _jade],
+                  onTap: () {
+                    _playSfx('click');
+                    setState(() => _screen = _Screen.howTo);
+                  },
+                ),
+                _glossyButton(
+                  label: 'More Games',
+                  icon: Icons.grid_view_rounded,
+                  fontSize: 16,
+                  colors: const [Color(0xFFFFB300), Color(0xFFFF7A59)],
+                  onTap: () {
+                    _playSfx('click');
+                    Backend.instance.log('more_games_open');
+                    setState(() => _screen = _Screen.moreGames);
+                  },
+                ),
+              ]),
+          const SizedBox(height: 18),
+          // Separate Music / Sound toggles (independent).
+          Wrap(
+              spacing: 12,
+              runSpacing: 12,
+              alignment: WrapAlignment.center,
+              children: [
+                _togglePill(Icons.music_note, Icons.music_off, 'Music',
+                    _musicOn, _toggleMusic),
+                _togglePill(Icons.volume_up, Icons.volume_off, 'Sound',
+                    _soundOn, _toggleSound),
+              ]),
+          const SizedBox(height: 20),
+          const Text('v1.0.0 • TEST ads (no income yet)',
+              style: TextStyle(color: Colors.white38, fontSize: 12)),
+        ],
+      ),
+    );
+  }
+
+  Widget _stepBtn(IconData icon, VoidCallback onTap) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        width: 44,
+        height: 44,
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(colors: [_roseGold, _pink]),
+          shape: BoxShape.circle,
+        ),
+        child: Icon(icon, color: Colors.white, size: 26),
+      ),
+    );
+  }
+
+  Widget _pageHeader(String title, VoidCallback back) {
+    return Row(children: [
+      IconButton(
+        onPressed: back,
+        icon: const Icon(Icons.arrow_back_rounded, color: Colors.white),
+        style: IconButton.styleFrom(
+            backgroundColor: Colors.white.withOpacity(0.15)),
+      ),
+      const SizedBox(width: 12),
+      Text(title,
+          style: const TextStyle(
+              color: Colors.white, fontSize: 26, fontWeight: FontWeight.w900)),
+    ]);
+  }
+
+  Widget _howTo() {
+    final rows = <(String, String, String)>[
+      (
+        '🌸',
+        'Tap two identical FREE tiles',
+        'A tile is free when nothing sits on top of it and its left or right side is open.'
+      ),
+      (
+        '🌑',
+        'Blocked tiles are dimmed',
+        'Covered or squeezed tiles shake when tapped — clear the tiles around them first.'
+      ),
+      (
+        '❤️',
+        'Wrong pair = lose a heart',
+        'You have 3 hearts. Matching a different pair costs one.'
+      ),
+      (
+        '🔥',
+        'Combo for quick matches',
+        'Match again within 4 seconds to grow the combo and score more.'
+      ),
+      (
+        '⏰',
+        'Beat the timer',
+        'Clear every pair before time runs out. Levels get bigger and faster — unlimited!'
+      ),
+      (
+        '🎁',
+        'Power-ups via ads',
+        'Hint, Shuffle, Undo and +30s each use one rewarded ad. Lose? One second chance per level.'
+      ),
+    ];
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(20, 14, 20, 20),
+      children: [
+        _pageHeader('How to Play', () {
+          _playSfx('click');
+          setState(() => _screen = _Screen.home);
+        }),
+        const SizedBox(height: 18),
+        for (var i = 0; i < rows.length; i++)
+          TweenAnimationBuilder<double>(
+            tween: Tween(begin: 0, end: 1),
+            duration: Duration(milliseconds: 350 + i * 110),
+            curve: Curves.easeOut,
+            builder: (_, v, child) => Opacity(
+              opacity: v.clamp(0, 1),
+              child: Transform.translate(
+                  offset: Offset(0, 18 * (1 - v.clamp(0, 1))), child: child),
+            ),
+            child: Container(
+              margin: const EdgeInsets.only(bottom: 12),
+              padding: const EdgeInsets.all(16),
+              decoration: BoxDecoration(
+                gradient: LinearGradient(colors: [
+                  Colors.white.withOpacity(0.16),
+                  Colors.white.withOpacity(0.07),
+                ]),
+                borderRadius: BorderRadius.circular(22),
+                border: Border.all(color: Colors.white.withOpacity(0.25)),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Container(
+                    width: 56,
+                    height: 68,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      gradient:
+                          const LinearGradient(colors: [Colors.white, _ivory]),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: _roseGold, width: 2),
+                      boxShadow: [
+                        BoxShadow(
+                            color: Colors.black.withOpacity(0.3),
+                            blurRadius: 8,
+                            offset: const Offset(0, 4))
+                      ],
+                    ),
+                    child:
+                        Text(rows[i].$1, style: const TextStyle(fontSize: 30)),
+                  ),
+                  const SizedBox(width: 14),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(rows[i].$2,
+                            style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 17,
+                                fontWeight: FontWeight.w900)),
+                        const SizedBox(height: 4),
+                        Text(rows[i].$3,
+                            style: const TextStyle(
+                                color: Colors.white70, height: 1.35)),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        const SizedBox(height: 8),
+        Center(
+          child: _glossyButton(
+            label: 'PLAY NOW',
+            icon: Icons.play_arrow_rounded,
+            onTap: () => _startLevel(_selectedLevel),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _moreGames() {
+    return _MoreGamesPage(
+      onBack: () {
+        _playSfx('click');
+        setState(() => _screen = _Screen.home);
+      },
+      onTapGame: (game) async {
+        _playSfx('click');
+        Backend.instance.log(
+            'more_game_tap', {'game': game.name, 'package': game.packageId});
+        final uri = Uri.parse(game.storeUrl);
+        try {
+          await launchUrl(uri, mode: LaunchMode.externalApplication);
+        } catch (_) {
+          _toast('Could not open the store link.');
+        }
+      },
     );
   }
 
@@ -873,141 +1048,82 @@ class _GamePageState extends State<GamePage>
         spec.seconds == 0 ? 0.0 : (_secondsLeft / spec.seconds).clamp(0.0, 1.0);
     final mm = (_secondsLeft ~/ 60).toString().padLeft(2, '0');
     final ss = (_secondsLeft % 60).toString().padLeft(2, '0');
-
     return Stack(
-      key: const ValueKey('playing'),
       children: [
         Column(
           children: [
-            // Top HUD Bar
             Padding(
-              padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+              padding: const EdgeInsets.fromLTRB(14, 10, 14, 4),
               child: Row(
                 children: [
                   IconButton(
-                    onPressed: _confirmExitToHome,
-                    tooltip: 'Home',
+                    onPressed: () {
+                      _playSfx('click');
+                      _timer?.cancel();
+                      setState(() => _screen = _Screen.home);
+                    },
                     icon: const Icon(Icons.home_rounded, color: Colors.white),
                     style: IconButton.styleFrom(
-                      backgroundColor: Colors.white.withOpacity(0.14),
-                      minimumSize: const Size(40, 40),
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  IconButton(
-                    onPressed: _togglePause,
-                    tooltip: 'Pause',
-                    icon: Icon(
-                      _paused ? Icons.play_arrow_rounded : Icons.pause_rounded,
-                      color: Colors.white,
-                    ),
-                    style: IconButton.styleFrom(
-                      backgroundColor: Colors.white.withOpacity(0.14),
-                      minimumSize: const Size(40, 40),
-                    ),
+                        backgroundColor: Colors.white.withOpacity(0.15)),
                   ),
                   const SizedBox(width: 8),
-                  StatChip(icon: Icons.flag_rounded, text: 'Lv $_level', compact: true),
+                  _chip(Icons.flag, 'Lv $_level'),
                   const Spacer(),
-                  StatChip(icon: Icons.star_rounded, text: '$_score', compact: true),
+                  _chip(Icons.star_rounded, '$_score'),
                   const SizedBox(width: 8),
-                  Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      for (var i = 0; i < 3; i++)
-                        Icon(
-                          i < _hearts
-                              ? Icons.favorite_rounded
-                              : Icons.favorite_border_rounded,
-                          color: i < _hearts ? BloomColors.pink : Colors.white38,
-                          size: 21,
-                        ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-
-            // Timer & Progress Bar
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
-              child: Row(
-                children: [
-                  Icon(
-                    Icons.timer_rounded,
-                    color: _secondsLeft <= 30
-                        ? BloomColors.danger
-                        : BloomColors.gold,
-                    size: 19,
-                  ),
-                  const SizedBox(width: 5),
-                  Text(
-                    '$mm:$ss',
-                    style: TextStyle(
-                      color: _secondsLeft <= 30
-                          ? BloomColors.danger
-                          : Colors.white,
-                      fontWeight: FontWeight.w900,
-                      fontSize: 15,
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: ClipRRect(
-                      borderRadius: BorderRadius.circular(BloomRadii.pill),
-                      child: LinearProgressIndicator(
-                        value: timeFrac,
-                        minHeight: 8,
-                        color: _secondsLeft <= 30
-                            ? BloomColors.danger
-                            : BloomColors.gold,
-                        backgroundColor: Colors.white24,
+                  Row(children: [
+                    for (var i = 0; i < 3; i++)
+                      Icon(
+                        i < _hearts
+                            ? Icons.favorite_rounded
+                            : Icons.favorite_border_rounded,
+                        color: i < _hearts ? _pink : Colors.white38,
+                        size: 24,
                       ),
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Text(
-                    '$_pairsLeft left',
-                    style: const TextStyle(
-                      color: Colors.white70,
-                      fontWeight: FontWeight.w800,
-                      fontSize: 13,
-                    ),
-                  ),
-                  if (_combo > 1) ...[
-                    const SizedBox(width: 8),
-                    StatChip(
-                      icon: Icons.local_fire_department_rounded,
-                      text: 'x$_combo',
-                      accent: BloomColors.amber,
-                      compact: true,
-                    ),
-                  ],
+                  ]),
                 ],
               ),
             ),
-
-            // Responsive, Clipped Game Board (prevents accidental ad overlap)
-            Expanded(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-                child: ClipRect(
-                  child: RepaintBoundary(
-                    child: Center(child: _board(spec)),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(18, 4, 18, 2),
+              child: Row(children: [
+                Icon(Icons.timer_rounded,
+                    color: _secondsLeft <= 30 ? Colors.redAccent : _gold,
+                    size: 20),
+                const SizedBox(width: 6),
+                Text('$mm:$ss',
+                    style: TextStyle(
+                        color: _secondsLeft <= 30
+                            ? Colors.redAccent
+                            : Colors.white,
+                        fontWeight: FontWeight.w900,
+                        fontSize: 16)),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(999),
+                    child: LinearProgressIndicator(
+                      value: timeFrac,
+                      minHeight: 10,
+                      color: _secondsLeft <= 30 ? Colors.redAccent : _gold,
+                      backgroundColor: Colors.white24,
+                    ),
                   ),
                 ),
-              ),
+                const SizedBox(width: 12),
+                Text('$_pairsLeft pairs',
+                    style: const TextStyle(
+                        color: Colors.white70, fontWeight: FontWeight.w800)),
+                if (_combo > 1) ...[
+                  const SizedBox(width: 10),
+                  _chip(Icons.local_fire_department_rounded, 'x$_combo'),
+                ],
+              ]),
             ),
-
-            // Power-up Dock (clearly separated from banner ad below)
-            Container(
-              padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
-              decoration: BoxDecoration(
-                color: Colors.black.withOpacity(0.22),
-                border: Border(
-                  top: BorderSide(color: Colors.white.withOpacity(0.1)),
-                ),
-              ),
+            Expanded(child: Center(child: _board(spec))),
+            // Power-ups (rewarded TEST ad each).
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 2, 12, 10),
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                 children: [
@@ -1020,85 +1136,59 @@ class _GamePageState extends State<GamePage>
             ),
           ],
         ),
-        if (_paused && !_ended) _pauseOverlay(),
         if (_ended) _endOverlay(),
       ],
     );
   }
 
   Widget _powerBtn(IconData icon, String label, String kind) {
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        onTap: () => _powerUp(kind),
-        borderRadius: BorderRadius.circular(18),
-        child: Ink(
-          width: 74,
-          padding: const EdgeInsets.symmetric(vertical: 8),
-          decoration: BoxDecoration(
-            gradient: BloomColors.jadeButtonGradient,
-            borderRadius: BorderRadius.circular(18),
-            border: Border.all(color: Colors.white.withOpacity(0.38)),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withOpacity(0.28),
-                blurRadius: 8,
-                offset: const Offset(0, 4),
-              ),
-            ],
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(icon, color: BloomColors.gold, size: 22),
-              const SizedBox(height: 2),
-              Text(
-                label,
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.w800,
-                  fontSize: 12,
-                ),
-              ),
-              const Text(
-                '▶ ad',
-                style: TextStyle(color: Colors.white60, fontSize: 9.5),
-              ),
-            ],
-          ),
+    return GestureDetector(
+      onTap: () => _powerUp(kind),
+      child: Container(
+        width: 76,
+        padding: const EdgeInsets.symmetric(vertical: 9),
+        decoration: BoxDecoration(
+          gradient: const LinearGradient(
+              colors: [Color(0xFF12A37E), _jade],
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight),
+          borderRadius: BorderRadius.circular(20),
+          border: Border.all(color: Colors.white.withOpacity(0.45)),
+          boxShadow: [
+            BoxShadow(
+                color: Colors.black.withOpacity(0.35),
+                blurRadius: 10,
+                offset: const Offset(0, 5))
+          ],
         ),
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          Icon(icon, color: _gold, size: 26),
+          const SizedBox(height: 2),
+          Text(label,
+              style: const TextStyle(
+                  color: Colors.white,
+                  fontWeight: FontWeight.w900,
+                  fontSize: 13)),
+          const Text('▶ ad',
+              style: TextStyle(color: Colors.white60, fontSize: 10)),
+        ]),
       ),
     );
   }
 
   Widget _board(LevelSpec spec) {
-    // Compute free-tile lookup once per rebuild instead of O(N^2) inside every tile.
-    final freeIds = <int>{};
-    for (final t in _tiles) {
-      if (!t.removed && isFree(t, _tiles)) {
-        freeIds.add(t.id);
-      }
-    }
-    final sorted = [..._tiles]..sort((a, b) {
-        final byZ = a.pos.z.compareTo(b.pos.z);
-        return byZ != 0 ? byZ : a.pos.y.compareTo(b.pos.y);
-      });
-
     return LayoutBuilder(
       builder: (context, constraints) {
-        const aspect = 1.24;
-        const padX = 16.0;
-        const padY = 22.0;
-        final maxW = max(1.0, (constraints.maxWidth - padX) / spec.cols);
-        final maxH = max(1.0, ((constraints.maxHeight - padY) / spec.rows) / aspect);
-        final tileW = min(maxW, maxH).clamp(24.0, 68.0);
-        final tileH = tileW * aspect;
-        final boardW = tileW * spec.cols + padX;
-        final boardH = tileH * spec.rows + padY;
-
+        final tileW = (constraints.maxWidth - 20) / spec.cols;
+        final tileH = tileW * 1.26;
+        final boardH = tileH * spec.rows + 18;
+        final sorted = [..._tiles]..sort((a, b) {
+            final byZ = a.pos.z.compareTo(b.pos.z);
+            return byZ != 0 ? byZ : a.pos.y.compareTo(b.pos.y);
+          });
         return SizedBox(
-          width: boardW,
-          height: boardH,
+          width: constraints.maxWidth,
+          height: min(boardH, constraints.maxHeight),
           child: AnimatedBuilder(
             animation: Listenable.merge([_boardAnim, _shakeAnim, _pulseAnim]),
             builder: (context, _) {
@@ -1106,42 +1196,33 @@ class _GamePageState extends State<GamePage>
                 clipBehavior: Clip.none,
                 children: [
                   for (final tile in sorted)
-                    if (!tile.removed)
-                      _tileWidget(tile, tileW, tileH, freeIds.contains(tile.id)),
+                    if (!tile.removed) _tileWidget(tile, tileW, tileH),
                   for (final p in _popups)
                     Positioned(
-                      left: 8 + p.x * tileW - 36,
+                      left: 10 + p.x * tileW - 40,
                       top: 8 + p.y * tileH - 14,
                       child: TweenAnimationBuilder<double>(
                         key: ValueKey('popup-${p.id}'),
                         tween: Tween(begin: 0, end: 1),
-                        duration: const Duration(milliseconds: 850),
+                        duration: const Duration(milliseconds: 900),
                         builder: (_, v, child) => Opacity(
                           opacity: (1 - v).clamp(0, 1),
                           child: Transform.translate(
-                            offset: Offset(0, -32 * v),
-                            child: child,
-                          ),
+                              offset: Offset(0, -34 * v), child: child),
                         ),
                         child: Container(
                           padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 4,
-                          ),
+                              horizontal: 10, vertical: 4),
                           decoration: BoxDecoration(
-                            gradient: const LinearGradient(
-                              colors: [BloomColors.gold, BloomColors.pink],
-                            ),
-                            borderRadius: BorderRadius.circular(BloomRadii.pill),
+                            gradient:
+                                const LinearGradient(colors: [_gold, _pink]),
+                            borderRadius: BorderRadius.circular(999),
                           ),
-                          child: Text(
-                            p.text,
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontWeight: FontWeight.w900,
-                              fontSize: 13.5,
-                            ),
-                          ),
+                          child: Text(p.text,
+                              style: const TextStyle(
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.w900,
+                                  fontSize: 15)),
                         ),
                       ),
                     ),
@@ -1154,32 +1235,32 @@ class _GamePageState extends State<GamePage>
     );
   }
 
-  Widget _tileWidget(Tile tile, double tileW, double tileH, bool free) {
+  Widget _tileWidget(Tile tile, double tileW, double tileH) {
+    final free = isFree(tile, _tiles);
     final selected = tile.id == _selectedId;
     final hinted = _hintIds.contains(tile.id);
     final vanishing = _vanishing.contains(tile.id);
-    final delay = (tile.id % 24) / 24 * 0.4;
+    // Staggered entrance.
+    final delay = (tile.id % 24) / 24 * 0.45;
     final enter = ((_boardAnim.value - delay) / (1 - delay)).clamp(0.0, 1.0);
     final enterScale = Curves.easeOutBack.transform(enter);
     final shakeOffset = tile.id == _shakeId
         ? sin(_shakeAnim.value * pi * 5) * 5 * (1 - _shakeAnim.value)
         : 0.0;
-    final faceColor =
-        BloomColors.faceAccents[tile.face % BloomColors.faceAccents.length];
-    final left = 8 + tile.pos.x * tileW + tile.pos.z * 2.4 + shakeOffset;
-    final top = 12 + tile.pos.y * tileH - tile.pos.z * 4.2;
+    final faceColor = _faceColors[tile.face % _faceColors.length];
+    final left = 10 + tile.pos.x * tileW + tile.pos.z * 3.0 + shakeOffset;
+    final top = 12 + tile.pos.y * tileH - tile.pos.z * 5.0;
 
-    final face = Stack(
+    Widget face = Stack(
       children: [
-        // 3D Jade side depth
+        // Jade side / 3D edge.
         Positioned.fill(
           child: Transform.translate(
-            offset: const Offset(2.5, 3.5),
+            offset: const Offset(3, 4),
             child: DecoratedBox(
               decoration: BoxDecoration(
                 gradient: const LinearGradient(
-                  colors: [BloomColors.tileEdgeTop, BloomColors.tileEdgeBottom],
-                ),
+                    colors: [Color(0xFF12A37E), Color(0xFF0A5C46)]),
                 borderRadius: BorderRadius.circular(tileW * 0.2),
               ),
             ),
@@ -1187,63 +1268,74 @@ class _GamePageState extends State<GamePage>
         ),
         Positioned.fill(
           child: Container(
-            margin: const EdgeInsets.only(right: 2.5, bottom: 3.5),
+            margin: const EdgeInsets.only(right: 3, bottom: 4),
             decoration: BoxDecoration(
               gradient: LinearGradient(
                 colors: selected || hinted
                     ? const [Color(0xFFFFF3D6), Color(0xFFFFE3EC)]
-                    : const [Colors.white, BloomColors.ivory],
+                    : const [Colors.white, _ivory],
                 begin: Alignment.topLeft,
                 end: Alignment.bottomRight,
               ),
               borderRadius: BorderRadius.circular(tileW * 0.2),
               border: Border.all(
                 color: selected
-                    ? BloomColors.pink
+                    ? _pink
                     : hinted
-                        ? BloomColors.gold
-                        : BloomColors.roseGold.withOpacity(0.75),
-                width: selected || hinted ? 2.6 : 1.4,
+                        ? _gold
+                        : _roseGold.withOpacity(0.75),
+                width: selected || hinted ? 3 : 1.6,
               ),
               boxShadow: [
                 if (selected || hinted)
                   BoxShadow(
-                    color: (selected ? BloomColors.pink : BloomColors.gold)
-                        .withOpacity(0.45 + 0.35 * _pulseAnim.value),
-                    blurRadius: 14,
+                    color: (selected ? _pink : _gold)
+                        .withOpacity(0.45 + 0.4 * _pulseAnim.value),
+                    blurRadius: 16,
                     spreadRadius: 1,
                   ),
                 BoxShadow(
-                  color: Colors.black.withOpacity(0.24),
-                  blurRadius: 4,
-                  offset: const Offset(0, 2),
-                ),
+                    color: Colors.black.withOpacity(0.28),
+                    blurRadius: 5,
+                    offset: const Offset(0, 3)),
               ],
             ),
             child: Stack(
               children: [
+                // Gloss sweep.
+                Positioned(
+                  left: tileW * 0.12,
+                  top: 3,
+                  child: Container(
+                    width: tileW * 0.34,
+                    height: tileH * 0.3,
+                    decoration: BoxDecoration(
+                      color: Colors.white.withOpacity(0.55),
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                  ),
+                ),
                 Center(
                   child: Text(
                     kFaces[tile.face % kFaces.length],
-                    style: TextStyle(fontSize: tileW * 0.58),
+                    style: TextStyle(fontSize: tileW * 0.62),
                   ),
                 ),
+                // Suit dots (distinguish kinds at a glance).
                 Positioned(
                   left: 0,
                   right: 0,
-                  bottom: 2.5,
+                  bottom: 3,
                   child: Row(
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: [
                       for (var i = 0; i < (tile.face % 3) + 1; i++)
                         Container(
-                          width: max(3.5, tileW * 0.095),
-                          height: max(3.5, tileW * 0.095),
-                          margin: const EdgeInsets.symmetric(horizontal: 1),
+                          width: 5,
+                          height: 5,
+                          margin: const EdgeInsets.symmetric(horizontal: 1.5),
                           decoration: BoxDecoration(
-                            color: faceColor,
-                            shape: BoxShape.circle,
-                          ),
+                              color: faceColor, shape: BoxShape.circle),
                         ),
                     ],
                   ),
@@ -1252,8 +1344,8 @@ class _GamePageState extends State<GamePage>
                   Positioned.fill(
                     child: DecoratedBox(
                       decoration: BoxDecoration(
-                        color: BloomColors.blockedMask.withOpacity(0.46),
-                        borderRadius: BorderRadius.circular(tileW * 0.18),
+                        color: const Color(0xFF0B2E28).withOpacity(0.42),
+                        borderRadius: BorderRadius.circular(tileW * 0.2),
                       ),
                     ),
                   ),
@@ -1274,7 +1366,7 @@ class _GamePageState extends State<GamePage>
         child: TweenAnimationBuilder<double>(
           key: ValueKey('tile-${tile.id}-$vanishing'),
           tween: Tween(begin: 1, end: vanishing ? 0 : 1),
-          duration: const Duration(milliseconds: 340),
+          duration: const Duration(milliseconds: 360),
           curve: Curves.easeInBack,
           builder: (_, v, child) => Opacity(
             opacity: (v * enter).clamp(0, 1),
@@ -1289,73 +1381,6 @@ class _GamePageState extends State<GamePage>
     );
   }
 
-  Widget _pauseOverlay() {
-    return Container(
-      color: Colors.black54,
-      child: Center(
-        child: Container(
-          margin: const EdgeInsets.symmetric(horizontal: 32),
-          padding: const EdgeInsets.all(24),
-          decoration: BoxDecoration(
-            gradient: const LinearGradient(
-              colors: [Color(0xFF0E6B54), Color(0xFF083F36)],
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
-            ),
-            borderRadius: BorderRadius.circular(BloomRadii.xl),
-            border: Border.all(
-              color: BloomColors.gold.withOpacity(0.55),
-              width: 1.8,
-            ),
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Icon(
-                Icons.pause_circle_filled_rounded,
-                color: BloomColors.gold,
-                size: 56,
-              ),
-              const SizedBox(height: 8),
-              Text(
-                'Paused · Level $_level',
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 22,
-                  fontWeight: FontWeight.w900,
-                ),
-              ),
-              const SizedBox(height: 18),
-              GlossyButton(
-                label: 'Resume',
-                icon: Icons.play_arrow_rounded,
-                expand: true,
-                onTap: _togglePause,
-              ),
-              const SizedBox(height: 10),
-              GlossyButton(
-                label: 'Restart Level',
-                icon: Icons.refresh_rounded,
-                colors: const [BloomColors.jadeLight, BloomColors.jade],
-                fontSize: 17,
-                expand: true,
-                onTap: () => _startLevel(_level),
-              ),
-              const SizedBox(height: 10),
-              TextButton(
-                onPressed: _goHomeImmediate,
-                child: const Text(
-                  'Return Home',
-                  style: TextStyle(color: Colors.white70, fontWeight: FontWeight.w700),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
   Widget _endOverlay() {
     final stars = !_won
         ? 0
@@ -1365,62 +1390,56 @@ class _GamePageState extends State<GamePage>
                 ? 2
                 : 1;
     return Container(
-      color: Colors.black.withOpacity(0.58),
+      color: Colors.black.withOpacity(0.55),
       child: Stack(
         children: [
           if (_won)
             Positioned.fill(
               child: AnimatedBuilder(
                 animation: _confettiAnim,
-                builder: (_, __) => CustomPaint(
-                  painter: ConfettiPainter(_confettiAnim.value),
-                ),
+                builder: (_, __) =>
+                    CustomPaint(painter: _ConfettiPainter(_confettiAnim.value)),
               ),
             ),
           Center(
             child: TweenAnimationBuilder<double>(
               tween: Tween(begin: 0, end: 1),
-              duration: const Duration(milliseconds: 520),
+              duration: const Duration(milliseconds: 550),
               curve: Curves.easeOutBack,
               builder: (_, v, child) => Transform.scale(
-                scale: 0.78 + 0.22 * v.clamp(0, 1),
-                child: Opacity(opacity: v.clamp(0, 1), child: child),
-              ),
+                  scale: 0.75 + 0.25 * v.clamp(0, 1),
+                  child: Opacity(opacity: v.clamp(0, 1), child: child)),
               child: Container(
-                margin: const EdgeInsets.symmetric(horizontal: 28),
-                padding: const EdgeInsets.fromLTRB(24, 24, 24, 22),
+                margin: const EdgeInsets.symmetric(horizontal: 30),
+                padding: const EdgeInsets.fromLTRB(26, 24, 26, 22),
                 decoration: BoxDecoration(
                   gradient: const LinearGradient(
                     colors: [Color(0xFF0E6B54), Color(0xFF083F36)],
                     begin: Alignment.topLeft,
                     end: Alignment.bottomRight,
                   ),
-                  borderRadius: BorderRadius.circular(BloomRadii.xl),
-                  border: Border.all(
-                    color: BloomColors.gold.withOpacity(0.65),
-                    width: 2,
-                  ),
+                  borderRadius: BorderRadius.circular(32),
+                  border: Border.all(color: _gold.withOpacity(0.65), width: 2),
                   boxShadow: [
                     BoxShadow(
-                      color: Colors.black.withOpacity(0.45),
-                      blurRadius: 28,
-                      offset: const Offset(0, 14),
-                    ),
+                        color: Colors.black.withOpacity(0.5),
+                        blurRadius: 30,
+                        offset: const Offset(0, 14))
                   ],
                 ),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Text(_won ? '🌸' : '🌧️', style: const TextStyle(fontSize: 54)),
+                    Text(_won ? '🌸' : '🌧️',
+                        style: const TextStyle(fontSize: 58)),
                     const SizedBox(height: 6),
                     Text(
                       _won ? 'Level $_level Bloomed!' : 'Level $_level Wilted',
                       textAlign: TextAlign.center,
                       style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 25,
-                        fontWeight: FontWeight.w900,
-                      ),
+                          color: Colors.white,
+                          fontSize: 27,
+                          fontWeight: FontWeight.w900),
                     ),
                     if (_won) ...[
                       const SizedBox(height: 8),
@@ -1428,63 +1447,71 @@ class _GamePageState extends State<GamePage>
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: [
                           for (var i = 0; i < 3; i++)
-                            Icon(
-                              i < stars
-                                  ? Icons.star_rounded
-                                  : Icons.star_border_rounded,
-                              color: i < stars ? BloomColors.gold : Colors.white38,
-                              size: 42,
+                            TweenAnimationBuilder<double>(
+                              tween: Tween(begin: 0, end: 1),
+                              duration: Duration(milliseconds: 400 + i * 220),
+                              curve: Curves.elasticOut,
+                              builder: (_, v, child) => Transform.scale(
+                                  scale: v.clamp(0, 1.2), child: child),
+                              child: Icon(
+                                i < stars
+                                    ? Icons.star_rounded
+                                    : Icons.star_border_rounded,
+                                color: i < stars ? _gold : Colors.white38,
+                                size: 46,
+                              ),
                             ),
                         ],
                       ),
                     ] else ...[
                       const SizedBox(height: 8),
-                      Text(
-                        _loseReason,
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(
-                          color: Colors.white70,
-                          height: 1.35,
-                        ),
-                      ),
+                      Text(_loseReason,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(
+                              color: Colors.white70, height: 1.35)),
                     ],
                     const SizedBox(height: 14),
-                    StatChip(icon: Icons.star_rounded, text: 'Score $_score'),
-                    const SizedBox(height: 18),
+                    _chip(Icons.star_rounded, 'Score $_score'),
+                    const SizedBox(height: 20),
                     if (!_won && !_secondChanceUsed) ...[
-                      GlossyButton(
+                      _glossyButton(
                         label: 'Second Chance (ad)',
                         icon: Icons.replay_circle_filled_rounded,
-                        fontSize: 16,
-                        expand: true,
+                        fontSize: 17,
                         colors: const [Color(0xFFFFB300), Color(0xFFFF7A59)],
                         onTap: _secondChance,
                       ),
-                      const SizedBox(height: 10),
+                      const SizedBox(height: 12),
                     ],
-                    Row(
+                    Wrap(
+                      spacing: 12,
+                      runSpacing: 12,
+                      alignment: WrapAlignment.center,
                       children: [
-                        Expanded(
-                          child: GlossyButton(
-                            label: _won ? 'Next' : 'Retry',
-                            icon: _won
-                                ? Icons.arrow_forward_rounded
-                                : Icons.refresh_rounded,
-                            fontSize: 17,
-                            expand: true,
-                            onTap: _won ? _nextLevel : () => _startLevel(_level),
+                        if (_won)
+                          _glossyButton(
+                            label: 'Next Level',
+                            icon: Icons.arrow_forward_rounded,
+                            fontSize: 18,
+                            onTap: _nextLevel,
+                          )
+                        else
+                          _glossyButton(
+                            label: 'Retry',
+                            icon: Icons.refresh_rounded,
+                            fontSize: 18,
+                            onTap: () => _startLevel(_level),
                           ),
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: GlossyButton(
-                            label: 'Home',
-                            icon: Icons.home_rounded,
-                            fontSize: 17,
-                            expand: true,
-                            colors: const [BloomColors.jadeLight, BloomColors.jade],
-                            onTap: _goHomeImmediate,
-                          ),
+                        _glossyButton(
+                          label: 'Home',
+                          icon: Icons.home_rounded,
+                          fontSize: 18,
+                          colors: const [Color(0xFF12A37E), _jade],
+                          onTap: () {
+                            _playSfx('click');
+                            _timer?.cancel();
+                            setState(() => _screen = _Screen.home);
+                          },
                         ),
                       ],
                     ),
@@ -1497,4 +1524,268 @@ class _GamePageState extends State<GamePage>
       ),
     );
   }
+}
+
+/// More Games: 50 glossy app boxes (research list), remote Firestore
+/// `more_games` merged over the bundled fallback, tap opens the
+/// Play Store listing com.sajib.<slug_underscore>.
+class _MoreGamesPage extends StatefulWidget {
+  const _MoreGamesPage({required this.onBack, required this.onTapGame});
+  final VoidCallback onBack;
+  final void Function(MoreGame game) onTapGame;
+  @override
+  State<_MoreGamesPage> createState() => _MoreGamesPageState();
+}
+
+class _MoreGamesPageState extends State<_MoreGamesPage> {
+  List<MoreGame> _games =
+      kMoreGames.where((g) => g.order >= 1).toList(); // the 50
+
+  @override
+  void initState() {
+    super.initState();
+    () async {
+      final cached = await MoreGamesService.instance.cached();
+      if (mounted) {
+        setState(() => _games = cached.where((g) => g.order >= 1).toList());
+      }
+      final fresh = await MoreGamesService.instance.refresh();
+      if (mounted) {
+        setState(() => _games = fresh.where((g) => g.order >= 1).toList());
+      }
+    }();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(20, 14, 20, 6),
+          child: Row(children: [
+            IconButton(
+              onPressed: widget.onBack,
+              icon: const Icon(Icons.arrow_back_rounded, color: Colors.white),
+              style: IconButton.styleFrom(
+                  backgroundColor: Colors.white.withOpacity(0.15)),
+            ),
+            const SizedBox(width: 12),
+            const Text('More Games',
+                style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 26,
+                    fontWeight: FontWeight.w900)),
+            const Spacer(),
+            _countChip('${_games.length} games'),
+          ]),
+        ),
+        Expanded(
+          child: GridView.builder(
+            padding: const EdgeInsets.fromLTRB(18, 12, 18, 22),
+            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: 3,
+              crossAxisSpacing: 14,
+              mainAxisSpacing: 16,
+              childAspectRatio: 0.78,
+            ),
+            itemCount: _games.length,
+            itemBuilder: (context, i) {
+              final game = _games[i];
+              final isThis = game.packageId == 'com.sajib.mahjong_bloom';
+              return TweenAnimationBuilder<double>(
+                tween: Tween(begin: 0, end: 1),
+                duration: Duration(milliseconds: 300 + (i % 12) * 55),
+                curve: Curves.easeOutBack,
+                builder: (_, v, child) => Opacity(
+                  opacity: v.clamp(0, 1),
+                  child: Transform.scale(
+                      scale: 0.8 + 0.2 * v.clamp(0, 1), child: child),
+                ),
+                child: GestureDetector(
+                  onTap: () => widget.onTapGame(game),
+                  child: Column(
+                    children: [
+                      Expanded(
+                        child: Container(
+                          width: double.infinity,
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                              colors: game.colors,
+                              begin: Alignment.topLeft,
+                              end: Alignment.bottomRight,
+                            ),
+                            borderRadius: BorderRadius.circular(24),
+                            border: Border.all(
+                                color: isThis
+                                    ? _gold
+                                    : Colors.white.withOpacity(0.5),
+                                width: isThis ? 3 : 1.5),
+                            boxShadow: [
+                              BoxShadow(
+                                  color: game.colors.last.withOpacity(0.55),
+                                  blurRadius: 14,
+                                  offset: const Offset(0, 7))
+                            ],
+                          ),
+                          child: Stack(
+                            children: [
+                              // Gloss highlight.
+                              Positioned(
+                                left: 8,
+                                top: 6,
+                                child: Container(
+                                  width: 34,
+                                  height: 20,
+                                  decoration: BoxDecoration(
+                                    color: Colors.white.withOpacity(0.4),
+                                    borderRadius: BorderRadius.circular(999),
+                                  ),
+                                ),
+                              ),
+                              Center(
+                                child: Icon(moreGameSymbol(game),
+                                    color: Colors.white,
+                                    size: 46,
+                                    shadows: const [
+                                      Shadow(
+                                          color: Colors.black38,
+                                          blurRadius: 8,
+                                          offset: Offset(0, 3))
+                                    ]),
+                              ),
+                              if (isThis)
+                                Positioned(
+                                  right: 6,
+                                  top: 6,
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 7, vertical: 2),
+                                    decoration: BoxDecoration(
+                                      color: _gold,
+                                      borderRadius: BorderRadius.circular(999),
+                                    ),
+                                    child: const Text('YOU',
+                                        style: TextStyle(
+                                            fontSize: 9,
+                                            fontWeight: FontWeight.w900,
+                                            color: Color(0xFF5D4037))),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        game.name,
+                        maxLines: 2,
+                        textAlign: TextAlign.center,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w800,
+                            height: 1.1),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _countChip(String text) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+      decoration: BoxDecoration(
+        color: Colors.white.withOpacity(0.13),
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: Colors.white.withOpacity(0.3)),
+      ),
+      child: Text(text,
+          style: const TextStyle(
+              color: Colors.white, fontWeight: FontWeight.w800)),
+    );
+  }
+}
+
+class _GardenBackground extends StatelessWidget {
+  const _GardenBackground();
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      decoration: const BoxDecoration(
+        gradient: LinearGradient(
+          colors: [Color(0xFF0B4A3E), _deepJade, Color(0xFF052622)],
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+        ),
+      ),
+      child: CustomPaint(painter: _GardenPainter(), size: Size.infinite),
+    );
+  }
+}
+
+class _GardenPainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    final rng = Random(7);
+    final petal = Paint()..color = _pink.withOpacity(0.13);
+    final leaf = Paint()..color = const Color(0xFF2ECC8C).withOpacity(0.12);
+    final glow = Paint()..color = _gold.withOpacity(0.10);
+    for (var i = 0; i < 46; i++) {
+      final x = rng.nextDouble() * size.width;
+      final y = rng.nextDouble() * size.height;
+      final r = 5 + rng.nextDouble() * 17;
+      canvas.drawCircle(
+          Offset(x, y),
+          r,
+          i % 3 == 0
+              ? glow
+              : i.isEven
+                  ? petal
+                  : leaf);
+    }
+    // Soft top glow.
+    canvas.drawCircle(
+        Offset(size.width / 2, -size.height * 0.12),
+        size.width * 0.75,
+        Paint()..color = const Color(0xFFFFD6AA).withOpacity(0.10));
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
+}
+
+class _ConfettiPainter extends CustomPainter {
+  _ConfettiPainter(this.t);
+  final double t;
+  @override
+  void paint(Canvas canvas, Size size) {
+    final rng = Random(42);
+    const colors = [_pink, _gold, Color(0xFF2ECC8C), _roseGold, Colors.white];
+    for (var i = 0; i < 110; i++) {
+      final x0 = rng.nextDouble() * size.width;
+      final speed = 0.55 + rng.nextDouble() * 0.7;
+      final y = ((rng.nextDouble() + t * speed) % 1.15) * size.height;
+      final sway = sin((t * 6) + i) * 16;
+      final paint = Paint()..color = colors[i % colors.length].withOpacity(0.9);
+      canvas.save();
+      canvas.translate(x0 + sway, y);
+      canvas.rotate(t * 7 + i);
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+            const Rect.fromLTWH(-5, -3, 10, 6), const Radius.circular(2)),
+        paint,
+      );
+      canvas.restore();
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _ConfettiPainter old) => old.t != t;
 }
