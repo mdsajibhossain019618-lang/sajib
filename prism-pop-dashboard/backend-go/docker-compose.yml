@@ -1,0 +1,22 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: sajib_dashboard
+      POSTGRES_USER: sajib
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?password din}
+    volumes: [dbdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sajib"]
+      interval: 5s
+      retries: 10
+  api:
+    build: .
+    environment:
+      DATABASE_URL: postgres://sajib:${POSTGRES_PASSWORD}@db:5432/sajib_dashboard
+      OWNER_TOKEN: ${OWNER_TOKEN:?token din}
+      ADDR: ":8080"
+    ports: ["8080:8080"]
+    depends_on:
+      db: {condition: service_healthy}
+volumes: {dbdata: {}}

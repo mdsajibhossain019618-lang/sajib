@@ -1,0 +1,43 @@
+rules_version = '2';
+// bangla-golpo-studio rules.
+// Deploy (owner Firebase login lage, Blaze lage na):
+//   cd backend && firebase deploy --only firestore:rules
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isOwner() {
+      return request.auth != null
+        && request.auth.token.email == 'mdsajibhossain01916@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+    // Games report install/score events here; dashboard reads them.
+    match /prism_pop_events/{doc} {
+      allow read, create: if true;
+      allow update, delete: if isOwner();
+    }
+    // More Games list: every game reads it (public read),
+    // only the verified owner (dashboard Firebase Auth login) writes.
+    match /more_games/{packageId} {
+      allow read: if true;
+      allow create, update: if isOwner()
+        && request.resource.data.packageId == packageId
+        && request.resource.data.name is string
+        && request.resource.data.name.size() > 0
+        && request.resource.data.name.size() < 100;
+      allow delete: if isOwner();
+    }
+    // Remote Config per game: games read it, only owner writes.
+    // (Dashboard also mirrors the value on more_games/{packageId}.)
+    match /remote_config/{tag} {
+      allow read: if true;
+      allow create, update: if isOwner()
+        && request.resource.data.app == tag
+        && request.resource.data.interstitialEvery is int
+        && request.resource.data.interstitialEvery >= 1
+        && request.resource.data.interstitialEvery <= 1000;
+      allow delete: if isOwner();
+    }
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

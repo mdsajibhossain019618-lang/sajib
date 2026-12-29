@@ -4,12 +4,18 @@
 // count-up cards and charts. Data is live Firebase, clean only
 // (install-er porer data; test/pseudo events never show).
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'data.dart';
+import 'admin.dart';
+import 'team.dart';
+import 'website.dart';
+import 'settings.dart';
 
 export 'data.dart';
 
@@ -42,11 +48,12 @@ class DashboardApp extends StatelessWidget {
           backgroundColor: Color(0xFF1E1650),
           indicatorColor: Color(0xFF3A2B8F),
           labelTextStyle: WidgetStatePropertyAll(
-            TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w700),
+            TextStyle(
+                color: Colors.white, fontSize: 12, fontWeight: FontWeight.w700),
           ),
         ),
       ),
-      home: const DashboardPage(),
+      home: const LockGate(child: DashboardPage()),
     );
   }
 }
@@ -98,7 +105,8 @@ class FadeSlideIn extends StatelessWidget {
       curve: Curves.easeOutCubic,
       builder: (context, t, child) => Opacity(
         opacity: t,
-        child: Transform.translate(offset: Offset(0, 18 * (1 - t)), child: child),
+        child:
+            Transform.translate(offset: Offset(0, 18 * (1 - t)), child: child),
       ),
       child: child,
     );
@@ -113,23 +121,48 @@ class DashboardPage extends StatefulWidget {
 }
 
 class _DashboardPageState extends State<DashboardPage> {
-  List<GameEvent>? _rawEvents;
+  // Never null: bundled catalog list shows instantly, cache fills real
+  // numbers, network refresh happens in the background. Slow/no
+  // internet can no longer blank the dashboard ("Kono data nai").
+  List<GameEvent> _rawEvents = const [];
   String? _appFilter; // null = sob app ek sathe
-  DashboardStats? get _stats => _rawEvents == null
-      ? null
-      : DashboardStats(_rawEvents!, appFilter: _appFilter);
+  DashboardStats get _stats =>
+      DashboardStats(_rawEvents, appFilter: _appFilter);
   bool _hitLimit = false;
   String? _error;
-  bool _loading = true;
+  bool _loading = false;
+  bool _refreshing = false;
+  bool _fromCache = false;
   DateTime? _updatedAt;
   Timer? _timer;
   int _tab = 0;
+  List<AppInfo> _remoteApps = const [];
+  List<AppInfo> _extraApps = const [];
+
+  /// Single source for name/logo/version on every screen: bundled
+  /// catalog + local edits + live Firebase `more_games`.
+  List<AppInfo> get _catalog =>
+      effectiveCatalog(extra: _extraApps, remote: _remoteApps);
+
+  // Porishkar menu: protita tab-er nam + kaj ek jaygay.
+  static const _tabs = <(IconData, String, String)>[
+    (Icons.dashboard, 'Home', 'Sob game ek jaygay - game khulun, add/update korun'),
+    (Icons.apps, 'Overview', 'Ek game-er hisab - user, score, level, ads, crash'),
+    (Icons.people, 'Players', 'Player list - ke khelche, kar score koto'),
+    (Icons.notifications, 'Notify', 'Notification pathan - sobaike ba beche beche'),
+    (Icons.groups, 'Team', 'Team-er kaj - member, dayitto, task'),
+    (Icons.language, 'Website', 'Website - post, page, visitor report'),
+    (Icons.timeline, 'Events', 'Live event list - install, open, game, ad'),
+  ];
+
+  // App beche neyar chip sudhu jekhane dorkar sekhanei.
+  bool get _showAppSelector => _tab == 1 || _tab == 2 || _tab == 3 || _tab == 6;
 
   @override
   void initState() {
     super.initState();
-    _refresh();
-    _timer = Timer.periodic(const Duration(seconds: 60), (_) => _refresh());
+    _loadLocalThenRefresh();
+    _timer = Timer.periodic(const Duration(minutes: 10), (_) => _refresh());
   }
 
   @override
@@ -138,23 +171,102 @@ class _DashboardPageState extends State<DashboardPage> {
     super.dispose();
   }
 
-  Future<void> _refresh() async {
+  List<AppInfo> _extraFromPrefs(SharedPreferences prefs) => [
+        for (final r in prefs.getStringList('extra_games') ?? [])
+          () {
+            try {
+              return appInfoFromJson(jsonDecode(r) as Map);
+            } catch (_) {
+              return const AppInfo('', '', '', '');
+            }
+          }()
+      ].where((a) => a.packageId.isNotEmpty).toList();
+
+  /// Cache-first: last good snapshot + local edits show immediately,
+  /// then live data replaces them when the network answers.
+  Future<void> _loadLocalThenRefresh() async {
     try {
-      final result = await fetchEvents();
+      final prefs = await SharedPreferences.getInstance();
+      final cached = decodeEventsCache(prefs.getString('cache_events_v1'));
       if (!mounted) return;
       setState(() {
-        _rawEvents = result.events;
-        _hitLimit = result.hitLimit;
-        _error = null;
+        _extraApps = _extraFromPrefs(prefs);
+        _remoteApps = decodeAppsCache(prefs.getString('cache_more_games_v1'));
+        if (cached != null && cached.events.isNotEmpty) {
+          _rawEvents = cached.events;
+          _hitLimit = cached.hitLimit;
+          _updatedAt = cached.savedAt;
+          _fromCache = true;
+        }
+      });
+    } catch (_) {
+      // Prefs failure must not blank the bundled list either.
+    }
+    await _refresh();
+  }
+
+  Future<void> _refresh() async {
+    if (_refreshing) return; // timer + Retry never overlap
+    _refreshing = true;
+    if (mounted) setState(() => _loading = true);
+    try {
+      // Independent: one failing request never discards the other.
+      final since = _rawEvents.isEmpty ? null : latestEventTime(_rawEvents);
+      final eventsFuture = () async {
+        try {
+          return await fetchEvents(since: since);
+        } catch (_) {
+          return null;
+        }
+      }();
+      // more_games only when we have none cached (quota-safe);
+      // manual Retry with empty remote still fetches it.
+      final remoteFuture =
+          _remoteApps.isEmpty ? fetchMoreGames() : Future.value(null);
+      final result = await eventsFuture;
+      final remote = await remoteFuture;
+      final prefs = await SharedPreferences.getInstance();
+      final extra = _extraFromPrefs(prefs);
+      final merged = (result != null && !result.quotaExceeded)
+          ? mergeEvents(_rawEvents, result.events)
+          : null;
+      if (merged != null && merged.isNotEmpty) {
+        await prefs.setString(
+            'cache_events_v1',
+            encodeEventsCache(merged,
+                hitLimit: result!.hitLimit, savedAt: DateTime.now()));
+      }
+      if (remote != null) {
+        await prefs.setString('cache_more_games_v1', encodeAppsCache(remote));
+      }
+      if (!mounted) return;
+      setState(() {
+        _extraApps = extra;
+        if (remote != null) _remoteApps = remote;
+        if (result != null && result.quotaExceeded) {
+          _error =
+              'Go server theke data load hoy ni — internet/hosting check korun. Save kora data/list dekhacche.';
+        } else if (merged != null && merged.isNotEmpty) {
+          _rawEvents = merged;
+          _hitLimit = result!.hitLimit;
+          _updatedAt = DateTime.now();
+          _fromCache = false;
+          _error = null;
+        } else {
+          _error = _rawEvents.isEmpty
+              ? 'Data load hoy ni — internet check kore Retry din.'
+              : 'Internet slow/offline — ager save kora data dekhacche.';
+        }
         _loading = false;
-        _updatedAt = DateTime.now();
       });
     } catch (_) {
       if (!mounted) return;
       setState(() {
-        _error = 'Data load hoy ni. Internet check kore refresh din.';
+        _error = 'Internet slow/offline — save kora data/list dekhacche.';
         _loading = false;
       });
+    } finally {
+      _refreshing = false;
     }
   }
 
@@ -173,12 +285,15 @@ class _DashboardPageState extends State<DashboardPage> {
         child: SafeArea(
           child: Column(children: [
             _header(),
-            if (stats != null) _appSelector(stats),
+            _sectionHeader(),
+            if (_showAppSelector) _appSelector(stats),
+            if (_tab == 0) _homeShortcuts(),
             if (_error != null)
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
                 child: Row(children: [
-                  const Icon(Icons.cloud_off, color: Color(0xFFFF8A8A), size: 16),
+                  const Icon(Icons.cloud_off,
+                      color: Color(0xFFFF8A8A), size: 16),
                   const SizedBox(width: 6),
                   Expanded(
                     child: Text(_error!,
@@ -188,73 +303,179 @@ class _DashboardPageState extends State<DashboardPage> {
                   TextButton(onPressed: _refresh, child: const Text('Retry')),
                 ]),
               ),
+            if (_loading)
+              const LinearProgressIndicator(
+                  minHeight: 2,
+                  color: _accent,
+                  backgroundColor: Colors.transparent),
             Expanded(
-              child: _loading && stats == null
-                  ? const Center(
-                      child: CircularProgressIndicator(color: Colors.white))
-                  : stats == null
-                      ? const Center(
-                          child: Text('Kono data nai',
-                              style: TextStyle(color: Colors.white70)))
-                      : AnimatedSwitcher(
-                          duration: const Duration(milliseconds: 350),
-                          switchInCurve: Curves.easeOutCubic,
-                          transitionBuilder: (child, anim) => FadeTransition(
-                            opacity: anim,
-                            child: SlideTransition(
-                              position: Tween(
-                                      begin: const Offset(0.04, 0),
-                                      end: Offset.zero)
-                                  .animate(anim),
-                              child: child,
-                            ),
-                          ),
-                          child: KeyedSubtree(
-                            key: ValueKey(_tab),
-                            child: switch (_tab) {
-                              0 => _OverviewTab(
-                                  stats: stats,
-                                  hitLimit: _hitLimit,
-                                  onRefresh: _refresh),
-                              1 => _AppsTab(
-                                  stats: stats,
-                                  onSelect: (app) =>
-                                      setState(() { _appFilter = app; _tab = 0; })),
-                              2 => _PlayersTab(stats: stats),
-                              3 => _NotifyTab(stats: stats),
-                              _ => _EventsTab(stats: stats),
-                            },
-                          ),
-                        ),
+              child: AnimatedSwitcher(
+                duration: const Duration(milliseconds: 350),
+                switchInCurve: Curves.easeOutCubic,
+                transitionBuilder: (child, anim) => FadeTransition(
+                  opacity: anim,
+                  child: SlideTransition(
+                    position:
+                        Tween(begin: const Offset(0.04, 0), end: Offset.zero)
+                            .animate(anim),
+                    child: child,
+                  ),
+                ),
+                child: KeyedSubtree(
+                  key: ValueKey(_tab),
+                  child: switch (_tab) {
+                    0 => GamesHomeTab(
+                        stats: stats,
+                        catalog: _catalog,
+                        onCatalogChanged: _refresh),
+                    1 => _OverviewTab(
+                        stats: stats,
+                        catalog: _catalog,
+                        hitLimit: _hitLimit,
+                        onRefresh: _refresh),
+                    2 => _PlayersTab(stats: stats, catalog: _catalog),
+                    3 => _NotifyTab(stats: stats, catalog: _catalog),
+                    4 => const TeamTab(),
+                    5 => WebsiteTab(catalog: _catalog),
+                    _ => _EventsTab(stats: stats),
+                  },
+                ),
+              ),
             ),
           ]),
         ),
       ),
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _tab,
-        onDestinationSelected: (i) => setState(() => _tab = i),
-        destinations: const [
-          NavigationDestination(
-              icon: Icon(Icons.dashboard_outlined, color: Colors.white70),
-              selectedIcon: Icon(Icons.dashboard, color: Colors.white),
-              label: 'Overview'),
-          NavigationDestination(
-              icon: Icon(Icons.apps_outlined, color: Colors.white70),
-              selectedIcon: Icon(Icons.apps, color: Colors.white),
-              label: 'Apps'),
-          NavigationDestination(
-              icon: Icon(Icons.people_outline, color: Colors.white70),
-              selectedIcon: Icon(Icons.people, color: Colors.white),
-              label: 'Players'),
-          NavigationDestination(
-              icon: Icon(Icons.notifications_outlined, color: Colors.white70),
-              selectedIcon: Icon(Icons.notifications, color: Colors.white),
-              label: 'Notify'),
-          NavigationDestination(
-              icon: Icon(Icons.timeline_outlined, color: Colors.white70),
-              selectedIcon: Icon(Icons.timeline, color: Colors.white),
-              label: 'Events'),
+      bottomNavigationBar: _bottomMenu(),
+    );
+  }
+
+  /// Ekhon kon page-e achen + ei page-e ki kaj, porishkar kore.
+  Widget _sectionHeader() {
+    final (icon, title, subtitle) = _tabs[_tab];
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 6, 16, 2),
+      child: Row(children: [
+        Container(
+          width: 34,
+          height: 34,
+          decoration: BoxDecoration(
+            color: _accent.withOpacity(0.22),
+            borderRadius: BorderRadius.circular(10),
+          ),
+          child: Icon(icon, color: Colors.white, size: 19),
+        ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(title,
+                  style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 17,
+                      fontWeight: FontWeight.w900)),
+              Text(subtitle,
+                  style:
+                      const TextStyle(color: Colors.white60, fontSize: 12)),
+            ],
+          ),
+        ),
+      ]),
+    );
+  }
+
+  /// Home thekei sob jaygay jawar shortcut card (3 x 2).
+  Widget _homeShortcuts() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+      child: GridView.count(
+        crossAxisCount: 3,
+        shrinkWrap: true,
+        physics: const NeverScrollableScrollPhysics(),
+        mainAxisSpacing: 8,
+        crossAxisSpacing: 8,
+        childAspectRatio: 1.55,
+        children: [
+          for (var i = 1; i < _tabs.length; i++)
+            Material(
+              color: _card,
+              borderRadius: BorderRadius.circular(14),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(14),
+                onTap: () => setState(() => _tab = i),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(_tabs[i].$1, color: Colors.white, size: 22),
+                    const SizedBox(height: 5),
+                    Text(_tabs[i].$2,
+                        style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w800)),
+                  ],
+                ),
+              ),
+            ),
         ],
+      ),
+    );
+  }
+
+  /// Nicher porishkar menu: 7 ta jayga, icon + nam sobsomoy dekha jay.
+  Widget _bottomMenu() {
+    return Container(
+      decoration: const BoxDecoration(
+        color: Color(0xFF1E1650),
+        border: Border(top: BorderSide(color: Color(0xFF3A2B8F), width: 1)),
+      ),
+      child: SafeArea(
+        top: false,
+        child: SizedBox(
+          height: 64,
+          child: Row(
+            children: [
+              for (var i = 0; i < _tabs.length; i++)
+                Expanded(
+                  child: InkWell(
+                    onTap: () => setState(() => _tab = i),
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 12, vertical: 3),
+                          decoration: BoxDecoration(
+                            color: _tab == i
+                                ? const Color(0xFF3A2B8F)
+                                : Colors.transparent,
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Icon(_tabs[i].$1,
+                              size: 21,
+                              color: _tab == i
+                                  ? Colors.white
+                                  : Colors.white60),
+                        ),
+                        const SizedBox(height: 3),
+                        Text(_tabs[i].$2,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                                color: _tab == i
+                                    ? Colors.white
+                                    : Colors.white60,
+                                fontSize: 10.5,
+                                fontWeight: _tab == i
+                                    ? FontWeight.w900
+                                    : FontWeight.w600)),
+                      ],
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -268,23 +489,21 @@ class _DashboardPageState extends State<DashboardPage> {
         children: [
           _appChip(null, 'Sob App', null, stats.totalPlayers),
           for (final app in stats.apps)
-            _appChip(app, appLabelOf(app), appInfoOf(app)?.logo,
-                stats.playersOf(app)),
+            _appChip(app, catalogInfoOf(_catalog, app)?.name ?? appLabelOf(app),
+                catalogInfoOf(_catalog, app), stats.playersOf(app)),
         ],
       ),
     );
   }
 
-  Widget _appChip(String? app, String label, String? logo, int players) {
+  Widget _appChip(String? app, String label, AppInfo? info, int players) {
     final selected = _appFilter == app;
     return Padding(
       padding: const EdgeInsets.only(right: 8),
       child: ChoiceChip(
-        avatar: logo == null
+        avatar: info == null
             ? const Icon(Icons.sports_esports, size: 18, color: Colors.white)
-            : ClipRRect(
-                borderRadius: BorderRadius.circular(6),
-                child: Image.asset(logo, width: 24, height: 24)),
+            : AppLogo(info: info, size: 24),
         label: Text('$label ($players)'),
         selected: selected,
         onSelected: (_) => setState(() => _appFilter = app),
@@ -303,15 +522,10 @@ class _DashboardPageState extends State<DashboardPage> {
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 12, 8, 4),
       child: Row(children: [
-        Container(
-          width: 38,
-          height: 38,
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(12),
-            gradient: const LinearGradient(
-                colors: [Color(0xFFFF5C5C), Color(0xFFAA64FF)]),
-          ),
-          child: const Icon(Icons.sports_esports, color: Colors.white),
+        ClipRRect(
+          borderRadius: BorderRadius.circular(12),
+          child: Image.asset('assets/dashboard-logo.png',
+              width: 38, height: 38, fit: BoxFit.cover),
         ),
         const SizedBox(width: 10),
         Expanded(
@@ -327,15 +541,29 @@ class _DashboardPageState extends State<DashboardPage> {
                 _PulsingDot(ok: _error == null),
                 const SizedBox(width: 6),
                 Text(
-                  _updatedAt == null
-                      ? 'Live Firebase data'
-                      : 'Live - updated ${fmtTime(_updatedAt)}',
-                  style:
-                      const TextStyle(color: Colors.white60, fontSize: 12),
+                  _fromCache && _updatedAt != null
+                      ? 'Save kora data - ${fmtTime(_updatedAt)}'
+                      : _updatedAt == null
+                          ? 'Game list ready - data load hocche'
+                          : 'Live - updated ${fmtTime(_updatedAt)}',
+                  style: const TextStyle(color: Colors.white60, fontSize: 12),
                 ),
               ]),
             ],
           ),
+        ),
+        IconButton(
+          icon: const Icon(Icons.settings, color: Colors.white),
+          tooltip: 'Server Settings (Go backend)',
+          onPressed: () async {
+            await Navigator.push(
+                context,
+                MaterialPageRoute(
+                    builder: (_) => const ServerSettingsPage()));
+            if (!mounted) return;
+            setState(() => _remoteApps = const []);
+            _refresh();
+          },
         ),
         IconButton(
           icon: const Icon(Icons.refresh, color: Colors.white),
@@ -391,8 +619,12 @@ class _PulsingDotState extends State<_PulsingDot>
 // ---------------------------------------------------------------------
 class _OverviewTab extends StatelessWidget {
   const _OverviewTab(
-      {required this.stats, required this.hitLimit, required this.onRefresh});
+      {required this.stats,
+      required this.hitLimit,
+      required this.onRefresh,
+      this.catalog = kAppCatalog});
   final DashboardStats stats;
+  final List<AppInfo> catalog;
   final bool hitLimit;
   final Future<void> Function() onRefresh;
 
@@ -530,31 +762,33 @@ class _OverviewTab extends StatelessWidget {
             Column(children: [
               for (final entry in s.perApp.entries) ...[
                 Row(children: [
-                  if (appInfoOf(entry.key) != null)
-                    ClipRRect(
-                        borderRadius: BorderRadius.circular(8),
-                        child: Image.asset(appInfoOf(entry.key)!.logo,
-                            width: 34, height: 34))
-                  else
-                    const Icon(Icons.sports_esports, color: Colors.white),
+                  AppLogo(info: catalogInfoOf(catalog, entry.key), size: 34),
                   const SizedBox(width: 8),
                   Expanded(
-                    child: Text(appLabelOf(entry.key),
+                    child: Text(
+                        catalogInfoOf(catalog, entry.key)?.name ??
+                            appLabelOf(entry.key),
                         style: const TextStyle(
-                            color: Colors.white,
-                            fontWeight: FontWeight.w900)),
+                            color: Colors.white, fontWeight: FontWeight.w900)),
                   ),
                   Text('${entry.value.players} player',
                       style: const TextStyle(
                           color: Colors.white, fontWeight: FontWeight.w800)),
                 ]),
+                _infoRow(
+                    'Version (list-er sathe ek)',
+                    catalogInfoOf(catalog, entry.key)?.version.isNotEmpty ==
+                            true
+                        ? catalogInfoOf(catalog, entry.key)!.version
+                        : latestVersionOf(s.allEvents
+                            .where((e) => e.app == entry.key)
+                            .map((e) => e.appVersion))),
                 _infoRow('Session / Ad view / Best score',
                     '${entry.value.sessions} / ${entry.value.adViews} / ${entry.value.bestScore}'),
                 const Divider(color: Colors.white12, height: 18),
               ],
               if (s.perApp.isEmpty)
-                const Text('Data nai',
-                    style: TextStyle(color: Colors.white54)),
+                const Text('Data nai', style: TextStyle(color: Colors.white54)),
             ]),
             9,
           ),
@@ -563,24 +797,26 @@ class _OverviewTab extends StatelessWidget {
             Column(children: [
               _bar('Banner', s.adViews('ad_banner'), s.totalAdViews,
                   const Color(0xFF32AAFF)),
-              _bar('Interstitial (10 level por por)',
-                  s.adViews('ad_interstitial'), s.totalAdViews,
+              _bar(
+                  'Interstitial (10 level por por)',
+                  s.adViews('ad_interstitial'),
+                  s.totalAdViews,
                   const Color(0xFFFFAA28)),
               _bar('Rewarded', s.adViews('ad_rewarded'), s.totalAdViews,
                   const Color(0xFFFF5CA8)),
               const Divider(color: Colors.white12, height: 22),
-              _infoRow('Player proti ad view',
-                  s.adsPerPlayer.toStringAsFixed(1)),
+              _infoRow(
+                  'Player proti ad view', s.adsPerPlayer.toStringAsFixed(1)),
               _infoRow('Mot khelar somoy',
                   '${(s.totalPlaySeconds / 60).toStringAsFixed(1)} min'),
-              _infoRow('Gore ek game',
-                  '${s.avgGameSeconds.toStringAsFixed(0)} sec'),
+              _infoRow(
+                  'Gore ek game', '${s.avgGameSeconds.toStringAsFixed(0)} sec'),
               _infoRow('Clean event (install er pore)', '${s.events.length}'),
               if (hitLimit)
                 const Padding(
                   padding: EdgeInsets.only(top: 8),
                   child: Text(
-                    'Shesh $kEventLimit event dekhano hocche (hajar user er jonno fast rakha). Purono data Firebase-e ache.',
+                    'Shesh $kEventLimit event dekhano hocche (hajar user er jonno fast rakha). Purono data Go server-e ache.',
                     style: TextStyle(color: Colors.white54, fontSize: 12),
                   ),
                 ),
@@ -589,14 +825,13 @@ class _OverviewTab extends StatelessWidget {
           ),
           _section('Shesh 14 diner session', 10),
           _panel(_Chart(stats: s), 11),
-          _section('App version onujayi player', 12),
+          _section('User-der phone-e real version onujayi player', 12),
           _panel(
             Column(children: [
               for (final v in versions)
                 _bar('v${v.key}', v.value, s.totalPlayers, _accent),
               if (versions.isEmpty)
-                const Text('Data nai',
-                    style: TextStyle(color: Colors.white54)),
+                const Text('Data nai', style: TextStyle(color: Colors.white54)),
             ]),
             13,
           ),
@@ -644,8 +879,7 @@ class _Chart extends StatelessWidget {
                   const SizedBox(height: 4),
                   TweenAnimationBuilder<double>(
                     tween: Tween(
-                        begin: 0,
-                        end: 72 * days[i].sessions / maxSessions + 3),
+                        begin: 0, end: 72 * days[i].sessions / maxSessions + 3),
                     duration: Duration(milliseconds: 600 + i * 50),
                     curve: Curves.easeOutCubic,
                     builder: (context, h, _) => Container(
@@ -678,8 +912,9 @@ class _Chart extends StatelessWidget {
 // Players: search + filters + sort + pagination (hajar user-ready)
 // ---------------------------------------------------------------------
 class _PlayersTab extends StatefulWidget {
-  const _PlayersTab({required this.stats});
+  const _PlayersTab({required this.stats, this.catalog = kAppCatalog});
   final DashboardStats stats;
+  final List<AppInfo> catalog;
 
   @override
   State<_PlayersTab> createState() => _PlayersTabState();
@@ -734,24 +969,49 @@ class _PlayersTabState extends State<_PlayersTab> {
           scrollDirection: Axis.horizontal,
           padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
           children: [
-            _chip('Sobai', _activeDays == null,
-                () => setState(() { _activeDays = null; _resetPage(); })),
-            _chip('Aj active', _activeDays == 1,
-                () => setState(() { _activeDays = 1; _resetPage(); })),
-            _chip('7 dine active', _activeDays == 7,
-                () => setState(() { _activeDays = 7; _resetPage(); })),
-            _chip('30 dine active', _activeDays == 30,
-                () => setState(() { _activeDays = 30; _resetPage(); })),
+            _chip(
+                'Sobai',
+                _activeDays == null,
+                () => setState(() {
+                      _activeDays = null;
+                      _resetPage();
+                    })),
+            _chip(
+                'Aj active',
+                _activeDays == 1,
+                () => setState(() {
+                      _activeDays = 1;
+                      _resetPage();
+                    })),
+            _chip(
+                '7 dine active',
+                _activeDays == 7,
+                () => setState(() {
+                      _activeDays = 7;
+                      _resetPage();
+                    })),
+            _chip(
+                '30 dine active',
+                _activeDays == 30,
+                () => setState(() {
+                      _activeDays = 30;
+                      _resetPage();
+                    })),
             const SizedBox(width: 8),
             for (final v in widget.stats.appVersions)
-              _chip('v$v', _version == v,
+              _chip(
+                  'v$v',
+                  _version == v,
                   () => setState(() {
                         _version = _version == v ? null : v;
                         _resetPage();
                       })),
             PopupMenuButton<PlayerSort>(
               initialValue: _sort,
-              onSelected: (v) => setState(() { _sort = v; _resetPage(); }),
+              onSelected: (v) => setState(() {
+                _sort = v;
+                _resetPage();
+              }),
               itemBuilder: (context) => const [
                 PopupMenuItem(
                     value: PlayerSort.recent, child: Text('Shesh khela age')),
@@ -767,8 +1027,8 @@ class _PlayersTabState extends State<_PlayersTab> {
               ],
               child: Chip(
                 avatar: const Icon(Icons.sort, size: 16, color: Colors.white),
-                label: const Text('Sort',
-                    style: TextStyle(color: Colors.white)),
+                label:
+                    const Text('Sort', style: TextStyle(color: Colors.white)),
                 backgroundColor: Colors.white.withOpacity(0.10),
                 side: BorderSide.none,
               ),
@@ -794,14 +1054,14 @@ class _PlayersTabState extends State<_PlayersTab> {
                     style: TextStyle(color: Colors.white54)))
             : ListView.builder(
                 padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
-                itemCount: page.length + (page.length < filtered.length ? 1 : 0),
+                itemCount:
+                    page.length + (page.length < filtered.length ? 1 : 0),
                 itemBuilder: (context, i) {
                   if (i == page.length) {
                     return Padding(
                       padding: const EdgeInsets.symmetric(vertical: 10),
                       child: OutlinedButton(
-                        onPressed: () =>
-                            setState(() => _shown += _pageSize),
+                        onPressed: () => setState(() => _shown += _pageSize),
                         child: Text(
                             'Aro dekhao (${filtered.length - page.length} baki)'),
                       ),
@@ -811,6 +1071,7 @@ class _PlayersTabState extends State<_PlayersTab> {
                     index: i % _pageSize,
                     child: _PlayerTile(
                       player: page[i],
+                      catalog: widget.catalog,
                       now: widget.stats.now,
                       onTap: () => _showPlayer(context, page[i]),
                     ),
@@ -853,8 +1114,12 @@ class _PlayersTabState extends State<_PlayersTab> {
 
 class _PlayerTile extends StatelessWidget {
   const _PlayerTile(
-      {required this.player, required this.now, required this.onTap});
+      {required this.player,
+      required this.now,
+      required this.onTap,
+      this.catalog = kAppCatalog});
   final PlayerRow player;
+  final List<AppInfo> catalog;
   final DateTime now;
   final VoidCallback onTap;
 
@@ -872,22 +1137,13 @@ class _PlayerTile extends StatelessWidget {
       child: ListTile(
         onTap: onTap,
         leading: Stack(children: [
-          if (appInfoOf(p.app) != null)
-            ClipRRect(
-                borderRadius: BorderRadius.circular(12),
-                child: Image.asset(appInfoOf(p.app)!.logo,
-                    width: 44, height: 44))
-          else
-            CircleAvatar(
-              backgroundColor: _accent.withOpacity(0.35),
-              child: const Icon(Icons.person, color: Colors.white),
-            ),
+          AppLogo(info: catalogInfoOf(catalog, p.app), size: 44),
           if (active)
             const Positioned(
               right: 0,
               bottom: 0,
-              child: CircleAvatar(
-                  radius: 5, backgroundColor: Color(0xFF46D26E)),
+              child:
+                  CircleAvatar(radius: 5, backgroundColor: Color(0xFF46D26E)),
             ),
         ]),
         title: Text('${p.appLabel} - Player ${p.shortId}',
@@ -898,8 +1154,7 @@ class _PlayerTile extends StatelessWidget {
           'Install: ${fmtTime(p.firstSeen)} - Shesh: ${fmtTime(p.lastSeen)}',
           style: const TextStyle(color: Colors.white60, fontSize: 12),
         ),
-        trailing:
-            const Icon(Icons.chevron_right, color: Colors.white38),
+        trailing: const Icon(Icons.chevron_right, color: Colors.white38),
       ),
     );
   }
@@ -952,7 +1207,8 @@ class _PlayerDetailState extends State<_PlayerDetail> {
           const SizedBox(height: 14),
           Wrap(spacing: 8, runSpacing: 8, children: [
             _statChip(Icons.sports_esports, '${p.sessions} session'),
-            _statChip(Icons.emoji_events, 'Best ${p.bestScore} (L${p.bestLevel})'),
+            _statChip(
+                Icons.emoji_events, 'Best ${p.bestScore} (L${p.bestLevel})'),
             _statChip(Icons.ads_click, '${p.adViews} ad view'),
             _statChip(Icons.timer,
                 '${(p.playSeconds / 60).toStringAsFixed(1)} min kheleche'),
@@ -971,7 +1227,8 @@ class _PlayerDetailState extends State<_PlayerDetail> {
               padding: const EdgeInsets.symmetric(vertical: 10),
               child: OutlinedButton(
                 onPressed: () => setState(() => _shown += 30),
-                child: Text('Aro dekhao (${p.events.length - events.length} baki)'),
+                child: Text(
+                    'Aro dekhao (${p.events.length - events.length} baki)'),
               ),
             ),
         ],
@@ -1070,9 +1327,7 @@ class _EventsTabState extends State<_EventsTab> {
                     _shown = _pageSize;
                   }),
                   labelStyle: TextStyle(
-                      color: _type == entry.key
-                          ? Colors.white
-                          : Colors.white70,
+                      color: _type == entry.key ? Colors.white : Colors.white70,
                       fontWeight: FontWeight.w700),
                   selectedColor: _accent,
                   backgroundColor: Colors.white.withOpacity(0.08),
@@ -1100,7 +1355,8 @@ class _EventsTabState extends State<_EventsTab> {
                     style: TextStyle(color: Colors.white54)))
             : ListView.builder(
                 padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
-                itemCount: page.length + (page.length < filtered.length ? 1 : 0),
+                itemCount:
+                    page.length + (page.length < filtered.length ? 1 : 0),
                 itemBuilder: (context, i) {
                   if (i == page.length) {
                     return Padding(
@@ -1128,16 +1384,24 @@ class _EventTile extends StatelessWidget {
   (IconData, Color, String) get _meta => switch (event.type) {
         'install' => (Icons.download_done, const Color(0xFF46D26E), 'Install'),
         'app_open' => (Icons.open_in_new, const Color(0xFF32AAFF), 'App open'),
-        'game_start' =>
-          (Icons.play_arrow, const Color(0xFF2AD4C4), 'Game start'),
+        'game_start' => (
+            Icons.play_arrow,
+            const Color(0xFF2AD4C4),
+            'Game start'
+          ),
         'game_end' => (Icons.flag, const Color(0xFFFFAA28), 'Game end'),
-        'level_up' =>
-          (Icons.trending_up, const Color(0xFFFFDC3C), 'Level up'),
+        'level_up' => (Icons.trending_up, const Color(0xFFFFDC3C), 'Level up'),
         'ad_banner' => (Icons.ads_click, const Color(0xFF32AAFF), 'Banner ad'),
-        'ad_interstitial' =>
-          (Icons.fullscreen, const Color(0xFFFFAA28), 'Interstitial ad'),
-        'ad_rewarded' =>
-          (Icons.card_giftcard, const Color(0xFFFF5CA8), 'Rewarded ad'),
+        'ad_interstitial' => (
+            Icons.fullscreen,
+            const Color(0xFFFFAA28),
+            'Interstitial ad'
+          ),
+        'ad_rewarded' => (
+            Icons.card_giftcard,
+            const Color(0xFFFF5CA8),
+            'Rewarded ad'
+          ),
         'spin_win' => (Icons.casino, const Color(0xFFAA64FF), 'Spin win'),
         _ => (Icons.circle, Colors.white54, event.type),
       };
@@ -1207,93 +1471,119 @@ class _AppsTabState extends State<_AppsTab> {
     final apps = kAppCatalog
         .where((a) => a.name.toLowerCase().contains(_q.toLowerCase()))
         .toList();
-    return ListView(padding: const EdgeInsets.fromLTRB(16, 8, 16, 28), children: [
-      const Text('Sob app (52) - logo + nam',
-          style: TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w900)),
-      const Padding(
-        padding: EdgeInsets.symmetric(vertical: 6),
-        child: Text('Install kore app khullei player/data ekhane asbe. Data na thakle 0 dekhabe.',
-            style: TextStyle(color: Colors.white60, fontSize: 12)),
-      ),
-      TextField(
-        style: const TextStyle(color: Colors.white),
-        decoration: const InputDecoration(hintText: 'App khujun',
-            hintStyle: TextStyle(color: Colors.white38),
-            prefixIcon: Icon(Icons.search, color: Colors.white54)),
-        onChanged: (v) => setState(() => _q = v),
-      ),
-      const SizedBox(height: 12),
-      GridView.builder(
-        shrinkWrap: true,
-        physics: const NeverScrollableScrollPhysics(),
-        gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-            crossAxisCount: 3, mainAxisSpacing: 10, crossAxisSpacing: 10,
-            childAspectRatio: 0.82),
-        itemCount: apps.length,
-        itemBuilder: (context, i) {
-          final a = apps[i];
-          final players = widget.stats.playersOf(a.tag);
-          return InkWell(
-            onTap: () => widget.onSelect(a.tag),
-            borderRadius: BorderRadius.circular(18),
-            child: Container(
-              padding: const EdgeInsets.all(10),
-              decoration: BoxDecoration(
-                color: Colors.white.withOpacity(0.07),
+    return ListView(
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 28),
+        children: [
+          const Text('Sob app (52) - logo + nam',
+              style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 17,
+                  fontWeight: FontWeight.w900)),
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 6),
+            child: Text(
+                'Install kore app khullei player/data ekhane asbe. Data na thakle 0 dekhabe.',
+                style: TextStyle(color: Colors.white60, fontSize: 12)),
+          ),
+          TextField(
+            style: const TextStyle(color: Colors.white),
+            decoration: const InputDecoration(
+                hintText: 'App khujun',
+                hintStyle: TextStyle(color: Colors.white38),
+                prefixIcon: Icon(Icons.search, color: Colors.white54)),
+            onChanged: (v) => setState(() => _q = v),
+          ),
+          const SizedBox(height: 12),
+          GridView.builder(
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: 3,
+                mainAxisSpacing: 10,
+                crossAxisSpacing: 10,
+                childAspectRatio: 0.82),
+            itemCount: apps.length,
+            itemBuilder: (context, i) {
+              final a = apps[i];
+              final players = widget.stats.playersOf(a.tag);
+              return InkWell(
+                onTap: () => widget.onSelect(a.tag),
                 borderRadius: BorderRadius.circular(18),
-                border: Border.all(
-                    color: players > 0
-                        ? const Color(0xFF46D26E)
-                        : Colors.white12),
-              ),
-              child: Column(children: [
-                ClipRRect(borderRadius: BorderRadius.circular(16),
-                    child: Image.asset(a.logo, width: 64, height: 64)),
-                const SizedBox(height: 6),
-                Text(a.name, textAlign: TextAlign.center, maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(color: Colors.white,
-                        fontWeight: FontWeight.w800, fontSize: 12)),
-                Text('$players player',
-                    style: TextStyle(
+                child: Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: Colors.white.withOpacity(0.07),
+                    borderRadius: BorderRadius.circular(18),
+                    border: Border.all(
                         color: players > 0
-                            ? const Color(0xFF46D26E) : Colors.white54,
-                        fontSize: 11, fontWeight: FontWeight.w700)),
-              ]),
-            ),
-          );
-        },
-      ),
-      const SizedBox(height: 22),
-      const Text('More Games-e notun app add',
-          style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w900)),
-      const Text('Publish hole ekhan theke add korle sob app-er More Games-e auto asbe (remote list).',
-          style: TextStyle(color: Colors.white60, fontSize: 12)),
-      TextField(controller: _name, style: const TextStyle(color: Colors.white),
-          decoration: const InputDecoration(labelText: 'App er nam',
-              labelStyle: TextStyle(color: Colors.white60))),
-      TextField(controller: _pkg, style: const TextStyle(color: Colors.white),
-          decoration: const InputDecoration(labelText: 'Package (com.sajib....)',
-              labelStyle: TextStyle(color: Colors.white60))),
-      const SizedBox(height: 10),
-      FilledButton(
-        onPressed: () async {
-          if (_name.text.trim().isEmpty || _pkg.text.trim().isEmpty) return;
-          final r = await firestoreCreate('more_games', {
-            'name': _name.text.trim(),
-            'packageId': _pkg.text.trim(),
-            'playStoreUrl':
-                'https://play.google.com/store/apps/details?id=${_pkg.text.trim()}',
-            'createdAt': DateTime.now().toUtc().toIso8601String(),
-          });
-          if (mounted) setState(() => _status = r);
-        },
-        child: const Text('More Games-e add korun'),
-      ),
-      if (_status.isNotEmpty)
-        Padding(padding: const EdgeInsets.only(top: 8),
-            child: Text(_status, style: const TextStyle(color: Colors.amber))),
-    ]);
+                            ? const Color(0xFF46D26E)
+                            : Colors.white12),
+                  ),
+                  child: Column(children: [
+                    AppLogo(info: a, size: 64),
+                    const SizedBox(height: 6),
+                    Text(a.name,
+                        textAlign: TextAlign.center,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.w800,
+                            fontSize: 12)),
+                    Text('$players player',
+                        style: TextStyle(
+                            color: players > 0
+                                ? const Color(0xFF46D26E)
+                                : Colors.white54,
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700)),
+                  ]),
+                ),
+              );
+            },
+          ),
+          const SizedBox(height: 22),
+          const Text('More Games-e notun app add',
+              style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 16,
+                  fontWeight: FontWeight.w900)),
+          const Text(
+              'Publish hole ekhan theke add korle sob app-er More Games-e auto asbe (remote list).',
+              style: TextStyle(color: Colors.white60, fontSize: 12)),
+          TextField(
+              controller: _name,
+              style: const TextStyle(color: Colors.white),
+              decoration: const InputDecoration(
+                  labelText: 'App er nam',
+                  labelStyle: TextStyle(color: Colors.white60))),
+          TextField(
+              controller: _pkg,
+              style: const TextStyle(color: Colors.white),
+              decoration: const InputDecoration(
+                  labelText: 'Package (com.sajib....)',
+                  labelStyle: TextStyle(color: Colors.white60))),
+          const SizedBox(height: 10),
+          FilledButton(
+            onPressed: () async {
+              if (_name.text.trim().isEmpty || _pkg.text.trim().isEmpty) return;
+              final r = await firestoreCreate('more_games', {
+                'name': _name.text.trim(),
+                'packageId': _pkg.text.trim(),
+                'playStoreUrl':
+                    'https://play.google.com/store/apps/details?id=${_pkg.text.trim()}',
+                'createdAt': DateTime.now().toUtc().toIso8601String(),
+              });
+              if (mounted) setState(() => _status = r);
+            },
+            child: const Text('More Games-e add korun'),
+          ),
+          if (_status.isNotEmpty)
+            Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child:
+                    Text(_status, style: const TextStyle(color: Colors.amber))),
+        ]);
   }
 }
 
@@ -1301,8 +1591,9 @@ class _AppsTabState extends State<_AppsTab> {
 // Notify: select/all players, score/level template, queue push
 // ---------------------------------------------------------------------
 class _NotifyTab extends StatefulWidget {
-  const _NotifyTab({required this.stats});
+  const _NotifyTab({required this.stats, this.catalog = kAppCatalog});
   final DashboardStats stats;
+  final List<AppInfo> catalog;
   @override
   State<_NotifyTab> createState() => _NotifyTabState();
 }
@@ -1312,7 +1603,8 @@ class _NotifyTabState extends State<_NotifyTab> {
   bool _all = false;
   final _title = TextEditingController(text: '{game} - abar khelen!');
   final _body = TextEditingController(
-      text: 'Apnar score {score}, Level {level}! Abar khelen, notun record korun!');
+      text:
+          'Apnar score {score}, Level {level}! Abar khelen, notun record korun!');
   String _status = '';
 
   @override
@@ -1320,83 +1612,103 @@ class _NotifyTabState extends State<_NotifyTab> {
     final players = widget.stats.players;
     final targets = _all
         ? players
-        : players.where((p) => _selected.contains('${p.app}|${p.deviceId}')).toList();
-    return ListView(padding: const EdgeInsets.fromLTRB(16, 8, 16, 28), children: [
-      const Text('Notification pathan',
-          style: TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w900)),
-      SwitchListTile(
-        value: _all,
-        onChanged: (v) => setState(() => _all = v),
-        title: Text('Sob user (${players.length} jon)',
-            style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w800)),
-      ),
-      if (!_all)
-        for (final p in players.take(50))
-          CheckboxListTile(
-            value: _selected.contains('${p.app}|${p.deviceId}'),
-            onChanged: (v) => setState(() => v == true
-                ? _selected.add('${p.app}|${p.deviceId}')
-                : _selected.remove('${p.app}|${p.deviceId}')),
-            secondary: appInfoOf(p.app) == null
-                ? null
-                : ClipRRect(borderRadius: BorderRadius.circular(8),
-                    child: Image.asset(appInfoOf(p.app)!.logo, width: 36, height: 36)),
-            title: Text('${p.appLabel} - Player ${p.shortId}',
-                style: const TextStyle(color: Colors.white)),
-            subtitle: Text('Score ${p.bestScore} - Level ${p.bestLevel}',
-                style: const TextStyle(color: Colors.white60)),
+        : players
+            .where((p) => _selected.contains('${p.app}|${p.deviceId}'))
+            .toList();
+    return ListView(
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 28),
+        children: [
+          const Text('Notification pathan',
+              style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 17,
+                  fontWeight: FontWeight.w900)),
+          SwitchListTile(
+            value: _all,
+            onChanged: (v) => setState(() => _all = v),
+            title: Text('Sob user (${players.length} jon)',
+                style: const TextStyle(
+                    color: Colors.white, fontWeight: FontWeight.w800)),
           ),
-      TextField(controller: _title, style: const TextStyle(color: Colors.white),
-          decoration: const InputDecoration(labelText: 'Title ({game} {score} {level} {name})',
-              labelStyle: TextStyle(color: Colors.white60)),
-          onChanged: (_) => setState(() {})),
-      TextField(controller: _body, maxLines: 3, style: const TextStyle(color: Colors.white),
-          decoration: const InputDecoration(labelText: 'Message',
-              labelStyle: TextStyle(color: Colors.white60)),
-          onChanged: (_) => setState(() {})),
-      if (targets.isNotEmpty)
-        Container(
-          margin: const EdgeInsets.symmetric(vertical: 12),
-          padding: const EdgeInsets.all(14),
-          decoration: BoxDecoration(color: Colors.white.withOpacity(0.08),
-              borderRadius: BorderRadius.circular(16)),
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            const Text('Phone-e emon dekhabe:',
-                style: TextStyle(color: Colors.white54, fontSize: 12)),
-            Text(renderTemplate(_title.text, targets.first),
-                style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w900)),
-            Text(renderTemplate(_body.text, targets.first),
-                style: const TextStyle(color: Colors.white70)),
-          ]),
-        ),
-      FilledButton(
-        onPressed: targets.isEmpty
-            ? null
-            : () async {
-                var ok = 0; var last = '';
-                for (final p in targets) {
-                  last = await firestoreCreate('notification_queue', {
-                    'app': p.app,
-                    'deviceId': p.deviceId,
-                    'title': renderTemplate(_title.text, p),
-                    'body': renderTemplate(_body.text, p),
-                    'score': p.bestScore,
-                    'level': p.bestLevel,
-                    'status': 'queued',
-                    'createdAt': DateTime.now().toUtc().toIso8601String(),
-                  });
-                  if (last.contains('save')) ok++;
-                }
-                if (mounted) {
-                  setState(() => _status =
-                      '$ok/${targets.length} jon-er jonno queue hoyeche. $last Push delivery-r jonno FCM backend/Cloud Function lagbe.');
-                }
-              },
-        child: Text('Pathan (${targets.length} jon)'),
-      ),
-      if (_status.isNotEmpty)
-        Padding(padding: const EdgeInsets.only(top: 10),
-            child: Text(_status, style: const TextStyle(color: Colors.amber))),
-    ]);
+          if (!_all)
+            for (final p in players.take(50))
+              CheckboxListTile(
+                value: _selected.contains('${p.app}|${p.deviceId}'),
+                onChanged: (v) => setState(() => v == true
+                    ? _selected.add('${p.app}|${p.deviceId}')
+                    : _selected.remove('${p.app}|${p.deviceId}')),
+                secondary: AppLogo(
+                    info: catalogInfoOf(widget.catalog, p.app), size: 36),
+                title: Text('${p.appLabel} - Player ${p.shortId}',
+                    style: const TextStyle(color: Colors.white)),
+                subtitle: Text('Score ${p.bestScore} - Level ${p.bestLevel}',
+                    style: const TextStyle(color: Colors.white60)),
+              ),
+          TextField(
+              controller: _title,
+              style: const TextStyle(color: Colors.white),
+              decoration: const InputDecoration(
+                  labelText: 'Title ({game} {score} {level} {name})',
+                  labelStyle: TextStyle(color: Colors.white60)),
+              onChanged: (_) => setState(() {})),
+          TextField(
+              controller: _body,
+              maxLines: 3,
+              style: const TextStyle(color: Colors.white),
+              decoration: const InputDecoration(
+                  labelText: 'Message',
+                  labelStyle: TextStyle(color: Colors.white60)),
+              onChanged: (_) => setState(() {})),
+          if (targets.isNotEmpty)
+            Container(
+              margin: const EdgeInsets.symmetric(vertical: 12),
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                  color: Colors.white.withOpacity(0.08),
+                  borderRadius: BorderRadius.circular(16)),
+              child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text('Phone-e emon dekhabe:',
+                        style: TextStyle(color: Colors.white54, fontSize: 12)),
+                    Text(renderTemplate(_title.text, targets.first),
+                        style: const TextStyle(
+                            color: Colors.white, fontWeight: FontWeight.w900)),
+                    Text(renderTemplate(_body.text, targets.first),
+                        style: const TextStyle(color: Colors.white70)),
+                  ]),
+            ),
+          FilledButton(
+            onPressed: targets.isEmpty
+                ? null
+                : () async {
+                    var ok = 0;
+                    var last = '';
+                    for (final p in targets) {
+                      last = await firestoreCreate('notification_queue', {
+                        'app': p.app,
+                        'targetDeviceId': p.deviceId,
+                        'title': renderTemplate(_title.text, p),
+                        'body': renderTemplate(_body.text, p),
+                        'score': p.bestScore,
+                        'level': p.bestLevel,
+                        'status': 'queued',
+                        'createdAt': DateTime.now().toUtc().toIso8601String(),
+                      });
+                      if (last.contains('save')) ok++;
+                    }
+                    if (mounted) {
+                      setState(() => _status =
+                          '$ok/${targets.length} jon-er jonno queue hoyeche. $last Push pathabe Go server (hosting chalu na hole queue-tei thakbe).');
+                    }
+                  },
+            child: Text('Pathan (${targets.length} jon)'),
+          ),
+          if (_status.isNotEmpty)
+            Padding(
+                padding: const EdgeInsets.only(top: 10),
+                child:
+                    Text(_status, style: const TextStyle(color: Colors.amber))),
+        ]);
   }
 }
